@@ -408,6 +408,9 @@ class _HeldResults:
     def _expire(self, key):
         with self._lock:
             expired = self._results.pop(key, _MISSING) is not _MISSING
+            if expired:
+                # A take that still arrives returns at once; its caller retries the group.
+                self._ended.add(key)
         if expired:
             logger.warning("Dropped a distributed HTTP response no caller took: key=%s", key)
 
@@ -489,13 +492,6 @@ class _BoundedKeys:
         while len(self._keys) > self._limit:
             self._keys.popitem(last=False)
 
-    def _give_up(self, key):
-        """Nobody will take this key's response; drop it now or when (if) the call finishes."""
-        with self._lock:
-            self._takers.pop(key, None)
-            if self._results.pop(key, _MISSING) is _MISSING:
-                self._abandoned.add(key)
-
     def discard(self, key):
         self._keys.pop(key, None)
 
@@ -512,6 +508,11 @@ class _BoundedKeys:
 def _resolve(future, value):
     if not future.done():
         future.set_result(value)
+
+
+class WorkerResponseLost(RuntimeError):
+    """The worker finished the call but no longer holds its response (its take never
+    arrived in time). Retryable: the request can be generated again."""
 
 
 class WorkerStatusTimeout(TimeoutError):
@@ -632,8 +633,10 @@ def _init_ray_distributed_post(args):
         per_actor_conc,
     )
 
-    # One waiting take per in-flight call, plus discards and probes.
-    poster = ray.remote(concurrency_groups={"delivery": per_actor_conc + 16})(_HttpPosterActor)
+    # A waiting take is an idle coroutine, so the delivery group is sized well above the
+    # calls an actor normally has in flight (per_actor_conc); a take that still queues
+    # past the response grace gets a retryable WorkerResponseLost.
+    poster = ray.remote(concurrency_groups={"delivery": 4 * per_actor_conc + 64})(_HttpPosterActor)
     for node in nodes:
         node_id = node["NodeID"]
         scheduling = NodeAffinitySchedulingStrategy(node_id=node_id, soft=False)
@@ -774,7 +777,7 @@ async def _post_remote_with_deadline(actor, url, payload, max_retries, *, header
     # or caller backpressure against the deadline. Actor death still raises.
     result = await _await_ref(response)
     if result is None:
-        raise RuntimeError(f"HTTP worker dropped the response for {key} after reporting success")
+        raise WorkerResponseLost(f"HTTP worker no longer held the response for {key} when it was taken")
     return result
 
 

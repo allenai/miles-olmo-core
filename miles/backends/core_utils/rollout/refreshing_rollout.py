@@ -20,7 +20,7 @@ from miles.backends.core_utils.rollout import (
     sibling_timing,
 )
 from miles.backends.core_utils.rollout.async_rollout import ManagedFullyAsyncRolloutFn
-from miles.backends.core_utils.rollout.errors import GenerationRequestTimeout, WorkerStatusTimeout
+from miles.backends.core_utils.rollout.errors import GenerationRequestTimeout, ResponseLost, WorkerStatusTimeout
 from miles.backends.core_utils.rollout.generation_admission import GenerationAdmission
 from miles.rollout.base_types import GenerateFnOutput, RolloutFnEvalOutput
 from miles.rollout.generate_hub.single_turn import generate as single_turn_generate
@@ -225,6 +225,11 @@ class RefreshingRolloutFn(ManagedFullyAsyncRolloutFn):
                 rollout_errors.failure_description(error),
             )
             raise
+        except http_utils.WorkerResponseLost as error:
+            raise ResponseLost(
+                f"Policy refresh request {payload['rid']}: {error}. The HTTP worker's delivery calls were "
+                "saturated past the response grace; the prompt group is retried."
+            ) from error
         except http_utils.WorkerStatusTimeout as error:
             self._abort_abandoned_request(payload["rid"])
             raise WorkerStatusTimeout(

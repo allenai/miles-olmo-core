@@ -20,7 +20,7 @@ import pytest
 import ray
 
 from miles.backends.core_utils.rollout import refreshing_rollout
-from miles.backends.core_utils.rollout.errors import GenerationRequestTimeout, WorkerStatusTimeout
+from miles.backends.core_utils.rollout.errors import GenerationRequestTimeout, ResponseLost, WorkerStatusTimeout
 from miles.rollout.base_types import GenerateFnInput
 from miles.utils import http_utils
 from miles.utils.types import Sample
@@ -400,6 +400,26 @@ def test_a_response_whose_take_never_starts_expires_without_another_request(monk
 
     asyncio.run(scenario())
     assert len(held) == 0 and not held._results
+    # A take that was merely queued past the grace returns at once instead of waiting.
+    assert asyncio.run(asyncio.wait_for(held.take("key", 600), 1)) is None
+    assert not held._ended
+
+
+def test_a_lost_response_is_retried_through_bounded_group_recovery(monkeypatch, no_ray_cancel):
+    """If the worker no longer holds a finished response, the producer gets a retryable
+    GenerationRequestTimeout subclass, not a fatal RuntimeError."""
+    worker = _LateDeliveryWorker(delivery_seconds=0)
+
+    async def lost(key, wait_seconds):
+        await worker.held.take(key, wait_seconds)
+        return None
+
+    worker.take_result = SimpleNamespace(remote=lambda *a, **kw: asyncio.ensure_future(lost(*a, **kw)))
+    _use_workers(monkeypatch, [worker])
+    fn = _producer(_args(1, 30))
+    with pytest.raises(ResponseLost, match="no longer held the response") as raised:
+        asyncio.run(_generate(fn))
+    assert isinstance(raised.value, GenerationRequestTimeout)
 
 
 def test_bounded_keys_forget_the_oldest():

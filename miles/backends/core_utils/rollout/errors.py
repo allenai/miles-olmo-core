@@ -21,3 +21,8 @@ class WorkerStatusTimeout(GenerationRequestTimeout):
 
 class PromptPoolExhausted(RuntimeError):
     """All finite prompt pools are drained; no complete training batch remains."""
+
+
+class ResponseLost(GenerationRequestTimeout):
+    """The distributed HTTP worker finished a generation but no longer held its response
+    when the producer took it; retried like a generation timeout, diagnosed separately."""

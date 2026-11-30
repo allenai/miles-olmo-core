@@ -222,9 +222,45 @@ def test_held_results_free_abandoned_keys():
 
     status = asyncio.run(scenario())
     assert "completed_unix" in status
-    assert held._results == {"kept": "result"} and not held._running and not held._abandoned
+    assert held._results.keys() == {"kept"} and not held._running and not held._abandoned
     assert held.take("kept") == "result"
     assert len(held) == 0
+
+
+def test_held_results_drop_responses_no_caller_takes(monkeypatch):
+    """The HTTP actors are detached: a producer that dies between status and take must not
+    leave its response resident forever. It is dropped after the caller's status backstop."""
+    monkeypatch.setattr(http_utils, "_WORKER_STATUS_GRACE_SECONDS", 5.0)
+    now = [100.0]
+    held = http_utils._HeldResults(clock=lambda: now[0])
+
+    async def finished():
+        return "result"
+
+    asyncio.run(held.run("orphan", finished(), 10.0))  # expires at 100 + 10 + 5
+    now[0] = 114.0
+    asyncio.run(held.run("kept", finished(), 10.0))  # expires at 129
+    assert held._results.keys() == {"orphan", "kept"}, "a live caller still has time to take"
+
+    now[0] = 115.0
+    assert held.take("kept") == "result"
+    assert len(held) == 0, "the orphan expired while the next caller was served"
+    with pytest.raises(KeyError):
+        held.take("orphan")
+
+
+def test_missing_worker_status_is_not_reported_as_a_generation_timeout(monkeypatch, no_ray_cancel):
+    worker = _LateDeliveryWorker()
+
+    async def hung(key, *args, **kwargs):
+        await asyncio.sleep(60)
+
+    worker.post_and_hold = SimpleNamespace(remote=hung)
+    monkeypatch.setattr(http_utils, "_WORKER_STATUS_GRACE_SECONDS", 0.1)
+    with pytest.raises(TimeoutError, match="No HTTP worker status within 0.4s") as raised:
+        asyncio.run(http_utils._post_remote_with_deadline(worker, "http://unused", {}, 1, headers=None, timeout=0.3))
+    assert "not a worker-reported generation timeout" in str(raised.value)
+    assert len(worker.discarded) == 1 and len(no_ray_cancel) == 1
 
 
 class _Engine:

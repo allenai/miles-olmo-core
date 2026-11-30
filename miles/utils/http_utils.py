@@ -341,20 +341,22 @@ class _HeldResults:
     caller cannot turn a finished generation into a timeout.
     """
 
-    def __init__(self):
+    def __init__(self, clock=time.monotonic):
+        self._clock = clock
+        # key -> (response, monotonic expiry)
         self._results = {}
         self._running = set()
         # Running calls the caller gave up on; their results are dropped.
         self._abandoned = set()
 
     async def run(self, key, call, timeout):
-        started = time.monotonic()
+        started = self._clock()
         self._running.add(key)
         try:
             result = await asyncio.wait_for(call, timeout)
         except asyncio.TimeoutError:
             # Cancelling the call closes its connection to the router.
-            return {"timed_out": True, "elapsed_seconds": time.monotonic() - started}
+            return {"timed_out": True, "elapsed_seconds": self._clock() - started}
         finally:
             # Also on cancellation (ray.cancel), so nothing about this key stays behind.
             self._running.discard(key)
@@ -362,16 +364,30 @@ class _HeldResults:
             self._abandoned.discard(key)
         if isinstance(result, HTTPPostFailure):
             return {"failure": result}
+        finished = self._clock()
+        self._expire(finished)
         if not abandoned:
-            self._results[key] = result
-        return {"elapsed_seconds": time.monotonic() - started, "completed_unix": time.time()}
+            # A live caller asks for the response as soon as the small status reaches it.
+            # This actor is detached, so if the caller died first nothing would ever take
+            # the response; drop it after the caller's own status backstop instead.
+            self._results[key] = (result, finished + timeout + _WORKER_STATUS_GRACE_SECONDS)
+        return {"elapsed_seconds": finished - started, "completed_unix": time.time()}
 
     def take(self, key):
-        return self._results.pop(key)
+        self._expire(self._clock())
+        return self._results.pop(key)[0]
 
     def discard(self, key):
+        self._expire(self._clock())
         if self._results.pop(key, _MISSING) is _MISSING and key in self._running:
             self._abandoned.add(key)
+
+    def _expire(self, now):
+        expired = [key for key, (_, expiry) in self._results.items() if expiry <= now]
+        for key in expired:
+            del self._results[key]
+        if expired:
+            logger.warning("Dropped %d distributed HTTP responses no caller took (caller gone?)", len(expired))
 
     def __len__(self):
         return len(self._results) + len(self._running) + len(self._abandoned)
@@ -599,13 +615,21 @@ async def _post_remote_with_deadline(actor, url, payload, max_retries, *, header
     """Judge the deadline on the worker's finished call; then fetch its response unbounded."""
     key = uuid.uuid4().hex
     ref = actor.post_and_hold.remote(key, url, payload, max_retries, headers=headers, timeout=timeout, **options)
+    # The worker deadline starts when the actor runs the call. Time queued for one of the
+    # actor's concurrency slots counts only against this status backstop.
+    backstop = timeout + _WORKER_STATUS_GRACE_SECONDS
     try:
-        status = await asyncio.wait_for(_await_ref(ref), timeout + _WORKER_STATUS_GRACE_SECONDS)
-    except BaseException:
+        status = await asyncio.wait_for(_await_ref(ref), backstop)
+    except BaseException as error:
         # Cancelled, or the worker never reported: stop the call (a queued call never
         # dispatches, a running one closes its connection) and free any held result.
         _cancel_remote_post(ref)
         _discard_remote_result(actor, key)
+        if isinstance(error, asyncio.TimeoutError):
+            raise TimeoutError(
+                f"No HTTP worker status within {backstop:g}s; the call may have waited for an actor "
+                "slot or the worker was lost (not a worker-reported generation timeout)"
+            ) from error
         raise
     if "failure" in status:
         raise status["failure"].exception()

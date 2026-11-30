@@ -20,7 +20,7 @@ from miles.backends.core_utils.rollout import (
     sibling_timing,
 )
 from miles.backends.core_utils.rollout.async_rollout import ManagedFullyAsyncRolloutFn
-from miles.backends.core_utils.rollout.errors import GenerationRequestTimeout
+from miles.backends.core_utils.rollout.errors import GenerationRequestTimeout, WorkerStatusTimeout
 from miles.backends.core_utils.rollout.generation_admission import GenerationAdmission
 from miles.rollout.base_types import GenerateFnOutput, RolloutFnEvalOutput
 from miles.rollout.generate_hub.single_turn import generate as single_turn_generate
@@ -31,7 +31,7 @@ from miles.rollout.generate_utils.generate_endpoint_utils import (
 )
 from miles.rollout.inference_rollout.inference_rollout_eval import run_eval_datasets
 from miles.rollout.inference_rollout.inference_rollout_train import get_worker_urls
-from miles.utils import logger_utils
+from miles.utils import http_utils, logger_utils
 from miles.utils.http_utils import post
 from miles.utils.types import Sample
 
@@ -225,6 +225,13 @@ class RefreshingRolloutFn(ManagedFullyAsyncRolloutFn):
                 rollout_errors.failure_description(error),
             )
             raise
+        except http_utils.WorkerStatusTimeout as error:
+            self._abort_abandoned_request(payload["rid"])
+            raise WorkerStatusTimeout(
+                f"Policy refresh request {payload['rid']}: {error}. Check HTTP worker saturation "
+                "(http_post_actors_per_node / concurrency) and worker health; this is not an engine "
+                "generation timeout."
+            ) from error
         except TimeoutError as error:
             # The deadline cancels the await; the engine would keep decoding to the end.
             self._abort_abandoned_request(payload["rid"])

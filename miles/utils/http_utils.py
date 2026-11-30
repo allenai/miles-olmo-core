@@ -426,9 +426,19 @@ class _HeldResults:
 
     def discard(self, key):
         with self._lock:
-            self._wake(key, None)
-            if self._results.pop(key, _MISSING) is _MISSING and key in self._running:
+            woke = self._wake(key, None)
+            if self._results.pop(key, _MISSING) is not _MISSING:
+                return
+            if key in self._running:
                 self._abandoned.add(key)
+            elif key not in self._ended:
+                # The call has not started (Ray does not order calls across concurrency
+                # groups, and a cancelled call may never start): skip it if it does, and
+                # let a take that has not arrived yet return at once instead of holding a
+                # delivery slot until its deadline.
+                self._abandoned.add(key)
+                if not woke:
+                    self._ended.add(key)
 
     def _wake(self, key, value):
         """Resolve a waiting take on its own loop; call with the lock held."""
@@ -440,7 +450,8 @@ class _HeldResults:
 
     def __len__(self):
         with self._lock:
-            return len(self._results) + len(self._running) + len(self._abandoned) + len(self._takers)
+            # Held resources only; the bounded abandoned/ended tombstones are bookkeeping.
+            return len(self._results) + len(self._running) + len(self._takers)
 
 
 class _BoundedKeys:
@@ -476,6 +487,11 @@ class _BoundedKeys:
 def _resolve(future, value):
     if not future.done():
         future.set_result(value)
+
+
+class WorkerStatusTimeout(TimeoutError):
+    """The HTTP worker never reported a status: the call may still have been waiting for
+    an actor slot, or the worker was lost. Not a worker-reported generation timeout."""
 
 
 _MISSING = object()
@@ -716,15 +732,15 @@ async def _post_remote_with_deadline(actor, url, payload, max_retries, *, header
         # Cancelled, or the worker never reported: stop the call (a queued call never
         # dispatches, a running one closes its connection) and release the take.
         _cancel_remote_post(ref)
+        _cancel_remote_post(response)
         _discard_remote_result(actor, key)
         if isinstance(error, asyncio.TimeoutError):
-            raise TimeoutError(
+            raise WorkerStatusTimeout(
                 f"No HTTP worker status within {backstop:g}s; the call may have waited for an actor "
                 "slot or the worker was lost (not a worker-reported generation timeout)"
             ) from error
         raise
-    if "failure" in status or status.get("timed_out"):
-        _discard_remote_result(actor, key)
+    # A failed or timed-out call has already released its take on the worker.
     if "failure" in status:
         raise status["failure"].exception()
     if status.get("timed_out"):

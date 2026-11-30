@@ -20,7 +20,7 @@ import pytest
 import ray
 
 from miles.backends.core_utils.rollout import refreshing_rollout
-from miles.backends.core_utils.rollout.errors import GenerationRequestTimeout
+from miles.backends.core_utils.rollout.errors import GenerationRequestTimeout, WorkerStatusTimeout
 from miles.rollout.base_types import GenerateFnInput
 from miles.utils import http_utils
 from miles.utils.types import Sample
@@ -172,9 +172,13 @@ def test_unresponsive_worker_times_out_at_backstop_cancels_and_discards(monkeypa
     _use_workers(monkeypatch, [worker])
     monkeypatch.setattr(http_utils, "_WORKER_STATUS_GRACE_SECONDS", 0.1)
     fn = _producer(_args(1, TIMEOUT_SECONDS))
-    with pytest.raises(GenerationRequestTimeout):
+    # Retried like a generation timeout, but diagnosed as a missing worker status.
+    with pytest.raises(WorkerStatusTimeout, match="HTTP worker saturation") as raised:
         asyncio.run(_generate(fn))
-    assert len(worker.discarded) == 1 and len(no_ray_cancel) == 1
+    assert isinstance(raised.value, GenerationRequestTimeout)
+    assert "refresh_request_timeout" not in str(raised.value)
+    # Both the generation and its waiting delivery call are cancelled.
+    assert len(worker.discarded) == 1 and len(no_ray_cancel) == 2
     assert len(fn._request_aborter.ids) == 1
 
 
@@ -198,7 +202,8 @@ def test_cancel_aborts_once_and_releases_the_held_response(monkeypatch, no_ray_c
     assert len(worker.discarded) == (1 if cancel_after < GENERATION_SECONDS else 0)
     assert len(worker.held) == 0, "a cancelled request must not leave its response on the worker"
     # The worker call is cancelled only while generation is still running.
-    assert len(no_ray_cancel) == (1 if cancel_after < GENERATION_SECONDS else 0)
+    # The generation and delivery calls are cancelled only while generation is still running.
+    assert len(no_ray_cancel) == (2 if cancel_after < GENERATION_SECONDS else 0)
 
 
 def test_held_results_free_abandoned_keys():
@@ -231,7 +236,9 @@ def test_held_results_free_abandoned_keys():
 
     status = asyncio.run(scenario())
     assert "completed_unix" in status
-    assert held._results.keys() == {"kept"} and not held._running and not held._abandoned and not held._takers
+    assert held._results.keys() == {"kept"} and not held._running and not held._takers
+    # Discarding a key no call has reached leaves only a bounded tombstone.
+    assert "unknown" in held._abandoned and "unknown" in held._ended
     assert asyncio.run(held.take("kept", 1)) == "result"
     assert len(held) == 0
 
@@ -336,6 +343,28 @@ def test_a_take_after_a_failed_or_timed_out_call_returns_at_once_and_leaves_noth
     assert len(held) == 0 and not held._ended
 
 
+def test_a_discard_before_either_call_frees_the_delivery_slot_and_skips_the_call():
+    """Codex repro: a generation cancelled while queued may never start, and its discard
+    can reach the worker before the take. The late take must not hold a delivery slot
+    until its deadline, the late call must not run, and later requests still deliver."""
+    held = http_utils._HeldResults()
+
+    async def generation():
+        return "result"
+
+    async def scenario():
+        held.discard("cancelled")
+        assert await asyncio.wait_for(held.take("cancelled", 600), 1) is None
+        assert await held.run("cancelled", generation(), 1) == {"abandoned": True}
+        take = asyncio.create_task(held.take("next", 10))
+        await asyncio.sleep(0)
+        await held.run("next", generation(), 1)
+        return await take
+
+    assert asyncio.run(scenario()) == "result"
+    assert len(held) == 0
+
+
 def test_bounded_keys_forget_the_oldest():
     keys = http_utils._BoundedKeys(limit=2)
     for key in ("a", "b", "c"):
@@ -354,7 +383,8 @@ def test_missing_worker_status_is_not_reported_as_a_generation_timeout(monkeypat
     with pytest.raises(TimeoutError, match="No HTTP worker status within 0.4s") as raised:
         asyncio.run(http_utils._post_remote_with_deadline(worker, "http://unused", {}, 1, headers=None, timeout=0.3))
     assert "not a worker-reported generation timeout" in str(raised.value)
-    assert len(worker.discarded) == 1 and len(no_ray_cancel) == 1
+    # Both the generation and its waiting delivery call are cancelled.
+    assert len(worker.discarded) == 1 and len(no_ray_cancel) == 2
 
 
 class _Engine:

@@ -25,7 +25,15 @@ def test_worker_resources_and_total_connections(monkeypatch):
             created.append((self.options_value, kwargs))
             return object()
 
-    monkeypatch.setattr(ray, "remote", lambda cls: Actor())
+    groups = []
+
+    def remote(cls=None, **options):
+        if cls is None:  # ray.remote(**options)(cls)
+            groups.append(options.get("concurrency_groups"))
+            return remote
+        return Actor()
+
+    monkeypatch.setattr(ray, "remote", remote)
     monkeypatch.setattr(ray, "nodes", lambda: [dict(Alive=True, NodeID=f"{n:056x}") for n in range(3)])
     monkeypatch.setattr(http_utils, "_post_actors", [])
     monkeypatch.setattr(http_utils, "_client_concurrency", 9728)
@@ -34,6 +42,8 @@ def test_worker_resources_and_total_connections(monkeypatch):
     assert len(created) == 48
     assert all(options["num_cpus"] == 1 and options["max_concurrency"] == 203 for options, _ in created)
     assert all(kwargs["concurrency"] == 203 for _, kwargs in created)
+    # Response delivery has its own group: one waiting take per in-flight call, plus slack.
+    assert groups == [{"delivery": 203 + 16}]
 
 
 def test_remote_failure_does_not_resubmit_locally(monkeypatch):

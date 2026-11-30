@@ -296,6 +296,53 @@ def test_a_take_that_gives_up_drops_a_later_result():
     assert len(held) == 0
 
 
+def test_a_discard_racing_completion_never_strands_the_response():
+    """Codex repro: a discard landing between 'no longer running' and delivery used to see
+    neither a running call nor a stored result, so the response stayed forever."""
+    held = http_utils._HeldResults()
+    finish = held._finish
+
+    def discard_at_the_boundary(key, result):
+        held.discard(key)
+        finish(key, result)
+
+    held._finish = discard_at_the_boundary
+
+    async def finished():
+        return b"x" * 1_000_000
+
+    async def scenario():
+        take = asyncio.create_task(held.take("key", 10))
+        await asyncio.sleep(0)
+        await held.run("key", finished(), 1)
+        return await take
+
+    assert asyncio.run(scenario()) is None
+    assert len(held) == 0 and not held._results
+
+
+def test_a_take_after_a_failed_or_timed_out_call_returns_at_once_and_leaves_nothing():
+    held = http_utils._HeldResults()
+
+    async def hung():
+        await asyncio.sleep(10)
+
+    async def scenario():
+        status = await held.run("key", hung(), 0.01)
+        assert status["timed_out"]
+        return await asyncio.wait_for(held.take("key", 60), 1)
+
+    assert asyncio.run(scenario()) is None
+    assert len(held) == 0 and not held._ended
+
+
+def test_bounded_keys_forget_the_oldest():
+    keys = http_utils._BoundedKeys(limit=2)
+    for key in ("a", "b", "c"):
+        keys.add(key)
+    assert "a" not in keys and "b" in keys and "c" in keys and len(keys) == 2
+
+
 def test_missing_worker_status_is_not_reported_as_a_generation_timeout(monkeypatch, no_ray_cancel):
     worker = _LateDeliveryWorker()
 

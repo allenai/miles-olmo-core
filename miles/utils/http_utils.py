@@ -1,4 +1,5 @@
 import asyncio
+import collections
 import ipaddress
 import json
 import multiprocessing
@@ -357,7 +358,10 @@ class _HeldResults:
         self._results = {}
         self._running = set()
         # Calls the caller gave up on; their results are dropped.
-        self._abandoned = set()
+        self._abandoned = _BoundedKeys()
+        # Calls that ended without a response (timeout, failure, abandoned), so a take
+        # that arrives after the call returns at once instead of waiting.
+        self._ended = _BoundedKeys()
 
     async def run(self, key, call, timeout):
         with self._lock:
@@ -371,22 +375,31 @@ class _HeldResults:
             call.close()
             return {"abandoned": True}
         started = time.monotonic()
+        result = None
         try:
             result = await asyncio.wait_for(call, timeout)
         except asyncio.TimeoutError:
             # Cancelling the call closes its connection to the router.
             return {"timed_out": True, "elapsed_seconds": time.monotonic() - started}
         finally:
-            # Also on cancellation (ray.cancel), so nothing about this key stays behind.
-            with self._lock:
-                self._running.discard(key)
-                abandoned = key in self._abandoned
-                self._abandoned.discard(key)
+            # Finish and hand off in one critical section, so a concurrent discard sees
+            # either a running call or a delivered result, never neither. Also on
+            # cancellation (ray.cancel), so nothing about this key stays behind.
+            self._finish(key, None if isinstance(result, HTTPPostFailure) else result)
         if isinstance(result, HTTPPostFailure):
             return {"failure": result}
-        if not abandoned:
-            self._deliver(key, result)
         return {"elapsed_seconds": time.monotonic() - started, "completed_unix": time.time()}
+
+    def _finish(self, key, result):
+        with self._lock:
+            self._running.discard(key)
+            abandoned = key in self._abandoned
+            self._abandoned.discard(key)
+            if result is not None and not abandoned:
+                if not self._wake(key, result):
+                    self._results[key] = result
+            elif not self._wake(key, None):
+                self._ended.add(key)
 
     async def take(self, key, wait_seconds):
         """Return the response, or None if the call failed, timed out or was discarded."""
@@ -394,6 +407,9 @@ class _HeldResults:
         with self._lock:
             if key in self._results:
                 return self._results.pop(key)
+            if key in self._ended:
+                self._ended.discard(key)
+                return None
             taker = loop.create_future()
             self._takers[key] = (taker, loop)
         try:
@@ -414,11 +430,6 @@ class _HeldResults:
             if self._results.pop(key, _MISSING) is _MISSING and key in self._running:
                 self._abandoned.add(key)
 
-    def _deliver(self, key, result):
-        with self._lock:
-            if not self._wake(key, result):
-                self._results[key] = result
-
     def _wake(self, key, value):
         """Resolve a waiting take on its own loop; call with the lock held."""
         if key not in self._takers:
@@ -430,6 +441,36 @@ class _HeldResults:
     def __len__(self):
         with self._lock:
             return len(self._results) + len(self._running) + len(self._abandoned) + len(self._takers)
+
+
+class _BoundedKeys:
+    """Insertion-ordered key set that forgets its oldest keys past ``limit``.
+
+    Bookkeeping for calls whose two halves arrive out of order; a key that falls out
+    only costs a take waiting until its own deadline.
+    """
+
+    def __init__(self, limit=65536):
+        self._keys = collections.OrderedDict()
+        self._limit = limit
+
+    def add(self, key):
+        self._keys[key] = None
+        self._keys.move_to_end(key)
+        while len(self._keys) > self._limit:
+            self._keys.popitem(last=False)
+
+    def discard(self, key):
+        self._keys.pop(key, None)
+
+    def __contains__(self, key):
+        return key in self._keys
+
+    def __len__(self):
+        return len(self._keys)
+
+    def __bool__(self):
+        return bool(self._keys)
 
 
 def _resolve(future, value):

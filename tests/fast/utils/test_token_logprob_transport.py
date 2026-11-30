@@ -138,7 +138,9 @@ def worker_class(monkeypatch):
         def remote(self, **kwargs):
             return object()
 
-    def remote(cls):
+    def remote(cls=None, **options):
+        if cls is None:  # ray.remote(**options)(cls)
+            return remote
         captured.append(cls)
         return Remote()
 

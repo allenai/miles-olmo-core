@@ -365,6 +365,43 @@ def test_a_discard_before_either_call_frees_the_delivery_slot_and_skips_the_call
     assert len(held) == 0
 
 
+def test_a_cancelled_delivery_call_drops_the_response_when_generation_finishes():
+    """Codex repro: Ray cancels take_result while it waits and the generation still completes."""
+    held = http_utils._HeldResults()
+
+    async def slow():
+        await asyncio.sleep(0.05)
+        return b"x" * 1_000_000
+
+    async def scenario():
+        take = asyncio.create_task(held.take("key", 10))
+        running = asyncio.create_task(held.run("key", slow(), 1))
+        await asyncio.sleep(0.01)
+        take.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await take
+        return await running
+
+    assert "completed_unix" in asyncio.run(scenario())
+    assert len(held) == 0 and not held._results
+
+
+def test_a_response_whose_take_never_starts_expires_without_another_request(monkeypatch):
+    monkeypatch.setattr(http_utils, "_WORKER_STATUS_GRACE_SECONDS", 0.05)
+    held = http_utils._HeldResults()
+
+    async def finished():
+        return b"x" * 1_000_000
+
+    async def scenario():
+        await held.run("key", finished(), 1)
+        assert held._results.keys() == {"key"}, "a take still on its way can collect it"
+        await asyncio.sleep(0.1)  # no further calls reach the worker
+
+    asyncio.run(scenario())
+    assert len(held) == 0 and not held._results
+
+
 def test_bounded_keys_forget_the_oldest():
     keys = http_utils._BoundedKeys(limit=2)
     for key in ("a", "b", "c"):

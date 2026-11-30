@@ -398,8 +398,18 @@ class _HeldResults:
             if result is not None and not abandoned:
                 if not self._wake(key, result):
                     self._results[key] = result
+                    # The take is submitted first and never queues behind generations, so
+                    # a response nobody takes within the grace means the take is gone
+                    # (cancelled before it started, or its caller died).
+                    asyncio.get_running_loop().call_later(_WORKER_STATUS_GRACE_SECONDS, self._expire, key)
             elif not self._wake(key, None):
                 self._ended.add(key)
+
+    def _expire(self, key):
+        with self._lock:
+            expired = self._results.pop(key, _MISSING) is not _MISSING
+        if expired:
+            logger.warning("Dropped a distributed HTTP response no caller took: key=%s", key)
 
     async def take(self, key, wait_seconds):
         """Return the response, or None if the call failed, timed out or was discarded."""
@@ -415,14 +425,22 @@ class _HeldResults:
         try:
             return await asyncio.wait_for(taker, wait_seconds)
         except asyncio.TimeoutError:
-            # Nobody will take this key's response; drop it when (if) the call finishes.
-            with self._lock:
-                if self._results.pop(key, _MISSING) is _MISSING:
-                    self._abandoned.add(key)
+            self._give_up(key)
             return None
+        except asyncio.CancelledError:
+            # ray.cancel of the delivery call, or the caller is gone.
+            self._give_up(key)
+            raise
         finally:
             with self._lock:
                 self._takers.pop(key, None)
+
+    def _give_up(self, key):
+        """Nobody will take this key's response; drop it now or when (if) the call finishes."""
+        with self._lock:
+            self._takers.pop(key, None)
+            if self._results.pop(key, _MISSING) is _MISSING:
+                self._abandoned.add(key)
 
     def discard(self, key):
         with self._lock:
@@ -470,6 +488,13 @@ class _BoundedKeys:
         self._keys.move_to_end(key)
         while len(self._keys) > self._limit:
             self._keys.popitem(last=False)
+
+    def _give_up(self, key):
+        """Nobody will take this key's response; drop it now or when (if) the call finishes."""
+        with self._lock:
+            self._takers.pop(key, None)
+            if self._results.pop(key, _MISSING) is _MISSING:
+                self._abandoned.add(key)
 
     def discard(self, key):
         self._keys.pop(key, None)

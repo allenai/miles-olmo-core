@@ -17,6 +17,7 @@ from miles.backends.core_utils import checkpoint, contract, data, expert_schedul
 from miles.backends.core_utils import metrics as training_metrics
 from miles.backends.core_utils import (
     models,
+    nonfinite_forensics,
     observability,
     packing,
     performance,
@@ -36,6 +37,7 @@ from miles.backends.core_utils.publication import (
 )
 from miles.backends.core_utils.publication.state import PolicyClock
 from miles.backends.core_utils.timing import startup_stage
+from miles.backends.core_utils.weight_dtypes import needs_new_bucket, publication_dtype
 from miles.backends.training_utils import parallel
 from miles.backends.training_utils.data import rollout as miles_data
 from miles.backends.training_utils.loss import objective as miles_loss
@@ -306,7 +308,11 @@ class OLMoCoreTrainRayActor(TrainRayActor):
             if self.args.olmo_core.publication_mode == "refresh":
                 self._agree(lambda: policy_refresh.validate_batch(rollout))
             versions = self._agree(lambda: data.policy_versions(rollout))
-            self._agree(lambda: self.clock.validate_versions(versions, self.args.olmo_core.max_policy_lag))
+            self._agree(
+                lambda: (
+                    self.clock.validate_versions(versions, self.args.olmo_core.max_policy_lag) if versions else None
+                )
+            )
             contract.record(
                 self.args,
                 {
@@ -401,9 +407,13 @@ class OLMoCoreTrainRayActor(TrainRayActor):
                 )
             step_versions = [version for batch in step_batches for version in data.policy_versions(batch)]
             self._agree(
-                lambda current=step_versions: self.clock.validate_versions(current, self.args.olmo_core.max_policy_lag)
+                lambda current=step_versions: (
+                    self.clock.validate_versions(current, self.args.olmo_core.max_policy_lag) if current else None
+                )
             )
-            normalization = contract.step_normalization(step_batches, self.args.global_batch_size)
+            normalization = contract.step_normalization(
+                step_batches, self.args.global_batch_size, getattr(self.args, "loss_constant_token_denominator", None)
+            )
             for batch in step_batches:
                 batch["aux_loss_div_factor"] = normalization.auxiliary_denominator
                 batch["aux_loss_response_div_factor"] = normalization.samples / normalization.world_size
@@ -468,6 +478,7 @@ class OLMoCoreTrainRayActor(TrainRayActor):
                     ),
                 )
             metric_template = {}
+            microbatch_counter = {"index": 0}
 
             def objective(
                 module,
@@ -476,6 +487,7 @@ class OLMoCoreTrainRayActor(TrainRayActor):
                 normalization=normalization,
                 readiness=readiness,
                 metric_template=metric_template,
+                microbatch_counter=microbatch_counter,
             ):
                 if "stopping_context" in batch:
                     loss, values = stopping.auxiliary_loss(
@@ -483,6 +495,8 @@ class OLMoCoreTrainRayActor(TrainRayActor):
                     )
                     self._agree(lambda: self._validate_loss(loss))
                     return loss, values
+                mb_index = microbatch_counter["index"]
+                microbatch_counter["index"] = mb_index + 1
                 with stopping.capture_readiness(module.model, batch, readiness, self.args.context_parallel_size):
                     logits = self._forward(module, batch)
                 if capture:
@@ -492,7 +506,18 @@ class OLMoCoreTrainRayActor(TrainRayActor):
                 )
                 if self.args.calculate_per_token_loss:
                     loss = normalization.scale_token_loss(loss)
-                self._agree(lambda: self._validate_loss(loss))
+                nonfinite_forensics.check_microbatch_and_diagnose(
+                    args=self.args,
+                    model=module.model,
+                    forward_fn=lambda: self._forward(module, batch),
+                    batch=batch,
+                    logits=logits,
+                    loss=loss,
+                    step=self.clock.completed_steps + 1,
+                    rollout_id=rollout_id,
+                    microbatch_index=mb_index,
+                    num_microbatches=count,
+                )
                 values = training_metrics.loss_metrics(metrics, loss)
                 if getattr(self.args.olmo_core, "forced_exit_positions", 0):
                     values.update({name: loss.detach().new_zeros(()) for name in stopping.METRICS})
@@ -579,7 +604,7 @@ class OLMoCoreTrainRayActor(TrainRayActor):
                             "balancing_reduction": self.args.olmo_core.router_aux_loss_reduction,
                             "z_reduction": self.args.olmo_core.router_z_loss_reduction,
                         },
-                        "reduction": "token" if self.args.calculate_per_token_loss else "response",
+                        "reduction": self._loss_reduction(),
                         "scoring_pass": scoring_mode,
                         "local_policy_objective": sum(float(m["normalized_policy_objective"]) for m in metrics),
                         "local_auxiliary_objective": aux_metrics,
@@ -703,6 +728,11 @@ class OLMoCoreTrainRayActor(TrainRayActor):
         if not local_batch or len(batches) % local_batch:
             raise ValueError("Rollout collection must contain complete optimizer batches on every rank")
 
+    def _loss_reduction(self):
+        if not self.args.calculate_per_token_loss:
+            return "response"
+        return "token" if getattr(self.args, "loss_constant_token_denominator", None) is None else "token_constant"
+
     @staticmethod
     def _validate_loss(loss):
         if not bool(torch.isfinite(loss)):
@@ -787,13 +817,15 @@ class OLMoCoreTrainRayActor(TrainRayActor):
             stream_moe=self.args.olmo_core.stream_moe_export,
             fused_experts=self.args.olmo_core.expert_publication == "fused",
         ):
+            dtype = publication_dtype(name, tensor)
+            nbytes = tensor.numel() * dtype.itemsize
             tensor_count += 1
-            byte_count += tensor.nbytes
-            if bucket and size + tensor.nbytes > self.args.update_weight_buffer_size:
+            byte_count += nbytes
+            if needs_new_bucket(size, nbytes, dtype, self.args.update_weight_buffer_size):
                 send(bucket)
                 bucket, size = [], 0
-            bucket.append((name, tensor.to(device="cuda", dtype=torch.bfloat16).contiguous()))
-            size += tensor.nbytes
+            bucket.append((name, tensor.to(device="cuda", dtype=dtype).contiguous()))
+            size += nbytes
         if bucket:
             send(bucket)
         export_done = time.perf_counter()
@@ -900,6 +932,12 @@ class OLMoCoreTrainRayActor(TrainRayActor):
             return
         updater.close()
 
+    def consume_blocking_export_pause(self) -> bool:
+        """Return True once if a blocking evaluation snapshot export ran since the last check."""
+        exported = bool(getattr(self, "_blocking_export_since_sync", False))
+        self._blocking_export_since_sync = False
+        return exported
+
     def capture_evaluation_snapshot(self, rollout_id, target):
         target = Path(target)
         # All ranks make the same decision; a failed collective/export propagates.
@@ -907,6 +945,7 @@ class OLMoCoreTrainRayActor(TrainRayActor):
         dist.broadcast_object_list(exists, src=0)
         if not exists[0]:
             self.export_hf(rollout_id, str(target))
+            self._blocking_export_since_sync = True
             if dist.get_rank() == 0:
                 logger.info(
                     "Background evaluation snapshot complete: update=%s path=%s", self.clock.completed_steps, target

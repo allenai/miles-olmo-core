@@ -7,6 +7,7 @@ from dataclasses import is_dataclass, replace
 from miles.backends.core_utils.data import policy_versions
 from miles.backends.core_utils.publication import policy_refresh
 from miles.backends.core_utils.rollout.queue_metrics import QueueMetrics
+from miles.ray.rollout.train_data_conversion import excluded_from_reward_baseline
 from miles.rollout.filter_hub.base_types import call_dynamic_filter, iter_samples
 from miles.rollout.filter_hub.common_filters import apply_missing_reward_filter
 from miles.rollout.fully_async_data_buffer import DefaultDataBuffer
@@ -14,7 +15,17 @@ from miles.utils.function_registry import load_function
 from miles.utils.types import Sample
 
 
+def baseline_members(group):
+    """The group without rows excluded from its reward baseline (partial-group dummies)."""
+    if not isinstance(group, list) or not all(isinstance(sample, Sample) for sample in group):
+        return group
+    kept = [sample for sample in group if not excluded_from_reward_baseline(sample)]
+    return kept if len(kept) != len(group) else group
+
+
 class MeasuredDataBuffer(DefaultDataBuffer):
+    supports_retained_group_accounting = True
+
     def __init__(self, input):
         if not hasattr(DefaultDataBuffer, "on_dequeue"):
             raise RuntimeError("Completed-queue metrics require the pinned MILES runtime with on_dequeue support")
@@ -40,9 +51,11 @@ class MeasuredDataBuffer(DefaultDataBuffer):
             if self._records is not None:
                 self._records.record_group(samples, decision="aborted")
         else:
-            output = apply_missing_reward_filter(self._args, item.group)
+            # Filters judge the members present: a partial group's placeholders carry no reward evidence.
+            group = baseline_members(item.group)
+            output = apply_missing_reward_filter(self._args, group)
             if output.keep:
-                output = call_dynamic_filter(self._group_filter, self._args, item.group)
+                output = call_dynamic_filter(self._group_filter, self._args, group)
             if self._records is not None:
                 self._records.record_group(
                     samples, decision="passed" if output.keep else "filtered", reason=output.reason
@@ -52,6 +65,11 @@ class MeasuredDataBuffer(DefaultDataBuffer):
                 return False
         await super().put(item)
         return True
+
+    def _preput_filter(self, input):
+        # The pre-filter reward metric counts the members present, not dummies.
+        group = baseline_members(input.group)
+        return super()._preput_filter(input if group is input.group else replace(input, group=group))
 
     def on_dequeue(self, entry, *, staleness, accepted):
         if self._records is not None:
@@ -67,6 +85,10 @@ class MeasuredDataBuffer(DefaultDataBuffer):
         finally:
             self._consumer_wait_seconds += time.monotonic() - started
 
+    def reset_consumer_wait(self) -> None:
+        """Discard accumulated queue wait after an abandoned or cancelled drain."""
+        self._consumer_wait_seconds = 0.0
+
     def get_metrics(self, trainer_model_id=None):
         waited, self._consumer_wait_seconds = self._consumer_wait_seconds, 0.0
         return {
@@ -78,6 +100,8 @@ class MeasuredDataBuffer(DefaultDataBuffer):
 
 
 class HomogeneousPolicyDataBuffer:
+    supports_retained_group_accounting = True
+
     def __init__(self, input):
         args = copy(input.args)
         collection = args.rollout_batch_size * args.n_samples_per_prompt
@@ -122,6 +146,15 @@ class HomogeneousPolicyDataBuffer:
         """Use the same stale-data/disposition checks without waiting for new work."""
         return await self._delegate.get(current_version=current_version, wait=False)
 
+    def retained_group_count(self) -> int:
+        return self._delegate.retained_group_count()
+
+    def drain_event(self):
+        return self._delegate.drain_event()
+
+    def reset_consumer_wait(self) -> None:
+        self._delegate.reset_consumer_wait()
+
     def get_metrics(self, trainer_model_id=None):
         rejected, incomplete, mixed = self._rejected, self._incomplete, self._mixed
         self._rejected = self._incomplete = self._mixed = 0
@@ -146,6 +179,8 @@ class HomogeneousPolicyDataBuffer:
     async def release_prepared_capacity(self, count):
         async with self._delegate._cond:
             self._delegate._capacity += count
+            if hasattr(self._delegate, "_drain_event"):
+                self._delegate._drain_event.set()
             self._delegate._cond.notify_all()
 
     async def reserve_drain_capacity(self, additional):
@@ -172,6 +207,8 @@ class RefreshPolicyDataBuffer(HomogeneousPolicyDataBuffer):
     FIFO consumption. A refreshed suffix never conceals an old prefix.
     """
 
+    supports_retained_group_accounting = True
+
     # The managed producer consumes False to retire intentionally filtered groups.
     async def put(self, item):  # ty: ignore[invalid-method-override]
         samples = list(iter_samples(item.group))
@@ -184,6 +221,7 @@ class RefreshPolicyDataBuffer(HomogeneousPolicyDataBuffer):
                 "metadata": [s.train_metadata for s in samples],
                 "response_lengths": [s.response_length for s in samples],
                 "weight_versions": [s.weight_versions for s in samples],
+                "total_lengths": [len(s.tokens) for s in samples],
             }
         )
         return await self._delegate.put(item)

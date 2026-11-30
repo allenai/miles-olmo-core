@@ -65,6 +65,7 @@ NON_COMPILE_CORE = {
     "engine_drain_timeout",
     "engine_update_timeout",
     "refresh_request_timeout",
+    "max_group_retries",
     "scoring_check_interval",
     "scoring_check_tolerance",
     "records_root",
@@ -169,6 +170,8 @@ def _core_triton_inputs(runtime_lock, settings, toolchain):
         "rollout_num_gpus",
         "sglang_server_concurrency",
         "async_max_concurrent_samples",
+        "async_max_retained_batches",
+        "async_auto_jit_pacing",
     ):
         miles.pop(key, None)
     # Only known single-GPU serving workers share a role key. Physical slot IDs

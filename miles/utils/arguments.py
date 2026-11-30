@@ -1,6 +1,7 @@
 import argparse
 import json
 import logging
+import math
 import os
 import re
 from string import Formatter
@@ -878,6 +879,32 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
+                "--async-max-retained-batches",
+                type=float,
+                default=None,
+                help=(
+                    "Maximum total prompt groups retained across the fully async pipeline at once, as a "
+                    "multiple of rollout_batch_size (floor(batches * rollout_batch_size) groups), counting "
+                    "in-flight, partially completed, completed awaiting FIFO insertion, buffered in the "
+                    "completed FIFO, and reserved for a prepared batch. Supported for built-in single-policy "
+                    "buffers only; multi-policy and arbitrary custom data buffers are rejected at startup. "
+                    "None (default) leaves retained group count unbounded beyond the per-stage limits."
+                ),
+            )
+            parser.add_argument(
+                "--async-auto-jit-pacing",
+                action="store_true",
+                default=False,
+                help=(
+                    "Enable adaptive just-in-time (JIT) pacing of retained prompt groups in fully async mode. "
+                    "Dynamically tightens retained group ownership when the trainer has near-zero wait and "
+                    "excess finished rollouts accumulate (e.g. startup compilation or trainer-bound phases), "
+                    "and snaps immediately back to the full-steam ceiling (--async-max-retained-batches if set, "
+                    "else producer_group_budget / rollout_batch_size + async_data_buffer_capacity_factor) "
+                    "whenever trainer wait exceeds 10s. Requires --fully-async and a built-in single-policy buffer."
+                ),
+            )
+            parser.add_argument(
                 "--async-data-buffer-capacity-factor",
                 type=float,
                 default=2.0,
@@ -1578,6 +1605,16 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
             reset_arg(parser, "--seed", type=int, default=1234)
             reset_arg(parser, "--clip-grad", type=float, default=1.0)
             reset_arg(parser, "--calculate-per-token-loss", action="store_true")
+            parser.add_argument(
+                "--loss-constant-token-denominator",
+                type=int,
+                default=None,
+                help=(
+                    "With --calculate-per-token-loss, divide each optimizer step's summed token loss by "
+                    "(samples in the step x this value) instead of the step's active-token count, as in "
+                    "Dr. GRPO. Usually --rollout-max-response-len. olmo_core backend only."
+                ),
+            )
             reset_arg(parser, "--lr", type=float, default=1e-6)
 
             parser.add_argument(
@@ -3276,6 +3313,13 @@ def miles_validate_args(args):
         raise ValueError(f"Unknown --update-weight-transfer-mode {mode!r}")
     if mode == "broadcast_packed" and (args.train_backend != "megatron" or args.colocate):
         raise ValueError("broadcast_packed requires Megatron non-colocated weight transfer")
+    if args.loss_constant_token_denominator is not None:
+        if not args.calculate_per_token_loss:
+            raise ValueError("--loss-constant-token-denominator requires --calculate-per-token-loss")
+        if args.loss_constant_token_denominator <= 0:
+            raise ValueError("--loss-constant-token-denominator must be positive")
+        if args.train_backend != "olmo_core":
+            raise ValueError("--loss-constant-token-denominator only supports --train-backend olmo_core")
     validate_dashboard_args(args)
 
     args.ft_components = _resolve_ft_components(args)
@@ -3354,6 +3398,17 @@ def miles_validate_args(args):
     args.use_sampling_support_replay = args.rollout_top_p < 1.0 or args.rollout_top_k > 0
     args.rollout_sampling_logprobs_mode = "support" if args.use_sampling_support_replay else "selected"
     if args.use_sampling_support_replay:
+        if (
+            args.train_backend == "olmo_core"
+            and args.entry == "train"
+            and not args.debug_rollout_only
+            and args.loss_type in ("policy_loss", "score_centering")
+        ):
+            raise ValueError(
+                "Core policy training requires --rollout-top-p 1 and --rollout-top-k -1. "
+                "With restricted sampling, Core scoring and the policy loss can disagree on token probabilities. "
+                "See https://github.com/allenai/miles-olmo-core/issues/52"
+            )
         if args.rollout_top_k == -1:
             raise ValueError(
                 "--rollout-top-p below 1 requires a positive --rollout-top-k; "
@@ -3832,6 +3887,31 @@ def miles_validate_args(args):
         )
 
     _resolve_rollout_functions(args)
+
+    if args.async_max_retained_batches is not None or args.async_auto_jit_pacing:
+        flag = (
+            "--async-max-retained-batches"
+            if args.async_max_retained_batches is not None
+            else "--async-auto-jit-pacing"
+        )
+        assert args.fully_async, f"{flag} requires --fully-async (or FullyAsyncRolloutFn)"
+        if args.async_max_retained_batches is not None:
+            assert math.isfinite(args.async_max_retained_batches) and args.async_max_retained_batches >= 1.0, (
+                f"--async-max-retained-batches ({args.async_max_retained_batches}) must be a finite number >= 1.0: "
+                f"a training step (and prepared-batch reservation) requires a full rollout batch of retained groups"
+            )
+        assert not resolve_megatron_config(args).is_multi_policy, (
+            f"{flag} is only supported for single-policy runs; "
+            "multi-policy buffers can deadlock under a shared retained-group cap"
+        )
+        if args.custom_async_data_buffer_path is not None:
+            buffer_cls = load_function(args.custom_async_data_buffer_path)
+            assert isinstance(buffer_cls, type) and buffer_cls.__dict__.get(
+                "supports_retained_group_accounting", False
+            ), (
+                f"{flag} is only supported with built-in single-policy buffers, "
+                f"got --custom-async-data-buffer-path={args.custom_async_data_buffer_path!r}"
+            )
 
     # Both snapshot postures drive the same RolloutManager._eval_checkpoint path.
     # (The fleet-vs-CheckpointEvalFn conflict is asserted where the posture is derived.)

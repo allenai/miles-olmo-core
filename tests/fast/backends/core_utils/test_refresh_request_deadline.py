@@ -86,7 +86,8 @@ class _LateDeliveryWorker:
     ``do_post`` is the single call the producer awaited before the fix: Ray
     resolves it only once the result has been transferred, so delivery time is
     inside it. The held-result calls split generation from delivery; the take
-    waits before it runs, like a call queued behind a busy object store.
+    starts at once (like Ray's delivery concurrency group) and its reply reaches
+    the caller late, like a transfer to a producer behind a busy object store.
     """
 
     def __init__(self, generation_seconds=GENERATION_SECONDS, delivery_seconds=DELIVERY_SECONDS):
@@ -96,7 +97,8 @@ class _LateDeliveryWorker:
         self.discarded = []
         self.do_post = SimpleNamespace(remote=self._do_post)
         self.post_and_hold = SimpleNamespace(remote=self._post_and_hold)
-        self.take_result = SimpleNamespace(remote=self._take_result)
+        # Ray starts an actor call when it is submitted, not when its ref is awaited.
+        self.take_result = SimpleNamespace(remote=lambda *a, **kw: asyncio.ensure_future(self._take_result(*a, **kw)))
         self.discard_result = SimpleNamespace(remote=self._discard)
 
     async def _generation(self):
@@ -111,9 +113,10 @@ class _LateDeliveryWorker:
     async def _post_and_hold(self, key, *args, timeout, **kwargs):
         return await self.held.run(key, self._generation(), timeout)
 
-    async def _take_result(self, key):
+    async def _take_result(self, key, wait_seconds):
+        result = await self.held.take(key, wait_seconds)
         await asyncio.sleep(self.delivery_seconds)
-        return self.held.take(key)
+        return result
 
     def _discard(self, key):
         self.discarded.append(key)
@@ -191,7 +194,8 @@ def test_cancel_aborts_once_and_releases_the_held_response(monkeypatch, no_ray_c
 
     asyncio.run(scenario())
     assert len(fn._request_aborter.ids) == 1
-    assert len(worker.discarded) == 1
+    # During delivery the response has already left the worker; there is nothing to discard.
+    assert len(worker.discarded) == (1 if cancel_after < GENERATION_SECONDS else 0)
     assert len(worker.held) == 0, "a cancelled request must not leave its response on the worker"
     # The worker call is cancelled only while generation is still running.
     assert len(no_ray_cancel) == (1 if cancel_after < GENERATION_SECONDS else 0)
@@ -213,40 +217,83 @@ def test_held_results_free_abandoned_keys():
         await asyncio.sleep(0)
         held.discard("running")
         await running
-        # Abandoned after it finished: the held result is freed.
+        # Finished before its take arrived, then abandoned: the held result is freed.
         await held.run("late", finished(), 1)
         held.discard("late")
         # Discarding a key that was already taken or never ran leaves nothing behind.
         held.discard("unknown")
+        # A waiting take is released by a discard.
+        waiting = asyncio.create_task(held.take("waiting", 10))
+        await asyncio.sleep(0)
+        held.discard("waiting")
+        assert await waiting is None
         return await held.run("kept", finished(), 1)
 
     status = asyncio.run(scenario())
     assert "completed_unix" in status
-    assert held._results.keys() == {"kept"} and not held._running and not held._abandoned
-    assert held.take("kept") == "result"
+    assert held._results.keys() == {"kept"} and not held._running and not held._abandoned and not held._takers
+    assert asyncio.run(held.take("kept", 1)) == "result"
     assert len(held) == 0
 
 
-def test_held_results_drop_responses_no_caller_takes(monkeypatch):
-    """The HTTP actors are detached: a producer that dies between status and take must not
-    leave its response resident forever. It is dropped after the caller's status backstop."""
-    monkeypatch.setattr(http_utils, "_WORKER_STATUS_GRACE_SECONDS", 5.0)
-    now = [100.0]
-    held = http_utils._HeldResults(clock=lambda: now[0])
+def test_a_waiting_take_receives_the_response_the_moment_generation_ends():
+    """The response leaves the worker when generation finishes, so nothing stays on this
+    detached actor for a caller that died, and a slow caller cannot lose it to a TTL."""
+    held = http_utils._HeldResults()
+
+    async def finished():
+        await asyncio.sleep(0.05)
+        return "result"
+
+    async def scenario():
+        take = asyncio.create_task(held.take("key", 10))
+        await asyncio.sleep(0)
+        status = await held.run("key", finished(), 1)
+        assert "completed_unix" in status
+        assert not held._results, "delivered to the waiting take, not held"
+        return await take
+
+    assert asyncio.run(scenario()) == "result"
+    assert len(held) == 0
+
+
+def test_a_take_that_arrives_late_still_gets_the_response():
+    """Ray does not order calls across concurrency groups; a late take finds the result."""
+    held = http_utils._HeldResults()
 
     async def finished():
         return "result"
 
-    asyncio.run(held.run("orphan", finished(), 10.0))  # expires at 100 + 10 + 5
-    now[0] = 114.0
-    asyncio.run(held.run("kept", finished(), 10.0))  # expires at 129
-    assert held._results.keys() == {"orphan", "kept"}, "a live caller still has time to take"
+    async def scenario():
+        await held.run("key", finished(), 1)
+        await asyncio.sleep(0.2)  # a busy producer, far past any generation deadline
+        return await held.take("key", 10)
 
-    now[0] = 115.0
-    assert held.take("kept") == "result"
-    assert len(held) == 0, "the orphan expired while the next caller was served"
-    with pytest.raises(KeyError):
-        held.take("orphan")
+    assert asyncio.run(scenario()) == "result"
+    assert len(held) == 0
+
+
+def test_a_take_that_gives_up_drops_a_later_result():
+    held = http_utils._HeldResults()
+
+    async def slow():
+        await asyncio.sleep(0.2)
+        return "result"
+
+    async def never_started():
+        return "result"
+
+    async def scenario():
+        running = asyncio.create_task(held.run("running", slow(), 1))
+        await asyncio.sleep(0)
+        assert await held.take("running", 0.05) is None
+        await running
+        # A take that gave up before its call even started: the call is skipped.
+        assert await held.take("queued", 0.01) is None
+        return await held.run("queued", never_started(), 1)
+
+    assert asyncio.run(scenario()) == {"abandoned": True}
+    assert len(held) == 0
 
 
 def test_missing_worker_status_is_not_reported_as_a_generation_timeout(monkeypatch, no_ray_cancel):
@@ -356,6 +403,45 @@ def test_real_worker_cancel_stops_the_call_and_holds_nothing(ray_worker):
         asyncio.run(scenario())
         assert engine.closed.wait(10), "ray.cancel must close the engine connection"
     assert len(fn._request_aborter.ids) == 1
+    assert _held_on(ray_worker) == 0
+
+
+@ray.remote
+class _Producer:
+    async def generate(self, worker, url, timeout):
+        return await http_utils._post_remote_with_deadline(worker, url, {}, 1, headers=None, timeout=timeout)
+
+
+def test_real_worker_releases_the_response_of_a_producer_that_died(ray_worker):
+    """Ray end to end: the HTTP actor is detached, so it must not keep a dead producer's response."""
+    with _Engine(delay=2) as engine:
+        producer = _Producer.remote()
+        ref = producer.generate.remote(ray_worker, f"http://127.0.0.1:{engine.server.server_port}/generate", 30)
+        time.sleep(1.0)
+        assert ray.get(ray_worker.held_requests.remote()) > 0, "the request is in flight"
+        ray.kill(producer)
+        with pytest.raises(ray.exceptions.RayActorError):
+            ray.get(ref)
+        # The engine answers after the producer is gone; nothing may stay on the worker.
+        time.sleep(2.0)
+        assert _held_on(ray_worker) == 0
+
+
+def test_real_worker_delivers_even_when_every_generation_slot_is_busy(ray_worker):
+    """Ray end to end: the take does not queue behind generations on the same actor."""
+    with _Engine(delay=0.2) as engine:
+        url = f"http://127.0.0.1:{engine.server.server_port}/generate"
+
+        async def scenario():
+            return await asyncio.gather(
+                *(
+                    http_utils._post_remote_with_deadline(ray_worker, url, {}, 1, headers=None, timeout=30)
+                    for _ in range(6)
+                )
+            )
+
+        responses = asyncio.run(scenario())
+    assert [response["text"] for response in responses] == ["ok"] * 6
     assert _held_on(ray_worker) == 0
 
 

@@ -6,6 +6,7 @@ import os
 import random
 import socket
 import subprocess
+import threading
 import time
 import uuid
 
@@ -336,61 +337,104 @@ class _HeldResults:
     """Worker-side generation deadline, separated from delivery to the caller.
 
     ``run`` bounds only the HTTP call (serving queue, generation, engine pauses)
-    and returns a small status that Ray inlines in the task reply. The response
-    stays here until ``take`` ships it, so a slow object transfer to a busy
-    caller cannot turn a finished generation into a timeout.
+    and returns a small status that Ray inlines in the task reply. The caller
+    submits ``take`` before ``run``; it waits in the actor's delivery concurrency
+    group (never queued behind generations) and returns the response as soon as
+    ``run`` finishes. A slow object transfer to a busy caller therefore cannot
+    turn a finished generation into a timeout, and the response leaves this
+    detached actor when generation ends, even if the caller has died.
     """
 
-    def __init__(self, clock=time.monotonic):
-        self._clock = clock
-        # key -> (response, monotonic expiry)
+    def __init__(self):
+        # Ray runs each concurrency group of an async actor on its own event loop
+        # thread, so takes and runs meet across threads: guard the state with a lock
+        # and wake a waiting take on its own loop.
+        self._lock = threading.Lock()
+        # key -> (future, loop) of a take waiting for its response
+        self._takers = {}
+        # Responses that finished before their take arrived (Ray does not order the
+        # two calls across concurrency groups); the take is already on its way.
         self._results = {}
         self._running = set()
-        # Running calls the caller gave up on; their results are dropped.
+        # Calls the caller gave up on; their results are dropped.
         self._abandoned = set()
 
     async def run(self, key, call, timeout):
-        started = self._clock()
-        self._running.add(key)
+        with self._lock:
+            skip = key in self._abandoned
+            if skip:
+                # The take gave up before this call started (its caller is gone).
+                self._abandoned.discard(key)
+            else:
+                self._running.add(key)
+        if skip:
+            call.close()
+            return {"abandoned": True}
+        started = time.monotonic()
         try:
             result = await asyncio.wait_for(call, timeout)
         except asyncio.TimeoutError:
             # Cancelling the call closes its connection to the router.
-            return {"timed_out": True, "elapsed_seconds": self._clock() - started}
+            return {"timed_out": True, "elapsed_seconds": time.monotonic() - started}
         finally:
             # Also on cancellation (ray.cancel), so nothing about this key stays behind.
-            self._running.discard(key)
-            abandoned = key in self._abandoned
-            self._abandoned.discard(key)
+            with self._lock:
+                self._running.discard(key)
+                abandoned = key in self._abandoned
+                self._abandoned.discard(key)
         if isinstance(result, HTTPPostFailure):
             return {"failure": result}
-        finished = self._clock()
-        self._expire(finished)
         if not abandoned:
-            # A live caller asks for the response as soon as the small status reaches it.
-            # This actor is detached, so if the caller died first nothing would ever take
-            # the response; drop it after the caller's own status backstop instead.
-            self._results[key] = (result, finished + timeout + _WORKER_STATUS_GRACE_SECONDS)
-        return {"elapsed_seconds": finished - started, "completed_unix": time.time()}
+            self._deliver(key, result)
+        return {"elapsed_seconds": time.monotonic() - started, "completed_unix": time.time()}
 
-    def take(self, key):
-        self._expire(self._clock())
-        return self._results.pop(key)[0]
+    async def take(self, key, wait_seconds):
+        """Return the response, or None if the call failed, timed out or was discarded."""
+        loop = asyncio.get_running_loop()
+        with self._lock:
+            if key in self._results:
+                return self._results.pop(key)
+            taker = loop.create_future()
+            self._takers[key] = (taker, loop)
+        try:
+            return await asyncio.wait_for(taker, wait_seconds)
+        except asyncio.TimeoutError:
+            # Nobody will take this key's response; drop it when (if) the call finishes.
+            with self._lock:
+                if self._results.pop(key, _MISSING) is _MISSING:
+                    self._abandoned.add(key)
+            return None
+        finally:
+            with self._lock:
+                self._takers.pop(key, None)
 
     def discard(self, key):
-        self._expire(self._clock())
-        if self._results.pop(key, _MISSING) is _MISSING and key in self._running:
-            self._abandoned.add(key)
+        with self._lock:
+            self._wake(key, None)
+            if self._results.pop(key, _MISSING) is _MISSING and key in self._running:
+                self._abandoned.add(key)
 
-    def _expire(self, now):
-        expired = [key for key, (_, expiry) in self._results.items() if expiry <= now]
-        for key in expired:
-            del self._results[key]
-        if expired:
-            logger.warning("Dropped %d distributed HTTP responses no caller took (caller gone?)", len(expired))
+    def _deliver(self, key, result):
+        with self._lock:
+            if not self._wake(key, result):
+                self._results[key] = result
+
+    def _wake(self, key, value):
+        """Resolve a waiting take on its own loop; call with the lock held."""
+        if key not in self._takers:
+            return False
+        taker, loop = self._takers.pop(key)
+        loop.call_soon_threadsafe(_resolve, taker, value)
+        return True
 
     def __len__(self):
-        return len(self._results) + len(self._running) + len(self._abandoned)
+        with self._lock:
+            return len(self._results) + len(self._running) + len(self._abandoned) + len(self._takers)
+
+
+def _resolve(future, value):
+    if not future.done():
+        future.set_result(value)
 
 
 _MISSING = object()
@@ -417,8 +461,8 @@ def _init_ray_distributed_post(args):
     if not nodes:
         raise RuntimeError("No alive Ray nodes to place HTTP POST actors.")
 
-    # Define the async actor
-    @ray.remote
+    # Define the async actor. Generation calls use the default concurrency group;
+    # response delivery has its own group (sized below) so it never queues behind generations.
     class _HttpPosterActor:
         def __init__(self, *, concurrency: int, observation_dir=None):
             self._observer = PostObserver(observation_dir)
@@ -434,12 +478,15 @@ def _init_ray_distributed_post(args):
                 key, self.do_post(url, payload, max_retries, headers=headers, **options), timeout
             )
 
-        async def take_result(self, key):
-            return self._held.take(key)
+        @ray.method(concurrency_group="delivery")
+        async def take_result(self, key, wait_seconds):
+            return await self._held.take(key, wait_seconds)
 
+        @ray.method(concurrency_group="delivery")
         async def discard_result(self, key):
             self._held.discard(key)
 
+        @ray.method(concurrency_group="delivery")
         async def held_requests(self):
             return len(self._held)
 
@@ -503,11 +550,13 @@ def _init_ray_distributed_post(args):
         per_actor_conc,
     )
 
+    # One waiting take per in-flight call, plus discards and probes.
+    poster = ray.remote(concurrency_groups={"delivery": per_actor_conc + 16})(_HttpPosterActor)
     for node in nodes:
         node_id = node["NodeID"]
         scheduling = NodeAffinitySchedulingStrategy(node_id=node_id, soft=False)
         for _ in range(workers_per_node):
-            actor = _HttpPosterActor.options(
+            actor = poster.options(
                 name=None,
                 lifetime="detached",
                 scheduling_strategy=scheduling,
@@ -614,15 +663,17 @@ async def post(
 async def _post_remote_with_deadline(actor, url, payload, max_retries, *, headers, timeout, **options):
     """Judge the deadline on the worker's finished call; then fetch its response unbounded."""
     key = uuid.uuid4().hex
-    ref = actor.post_and_hold.remote(key, url, payload, max_retries, headers=headers, timeout=timeout, **options)
     # The worker deadline starts when the actor runs the call. Time queued for one of the
     # actor's concurrency slots counts only against this status backstop.
     backstop = timeout + _WORKER_STATUS_GRACE_SECONDS
+    # Submitted first, so the response leaves the worker as soon as generation ends.
+    response = actor.take_result.remote(key, backstop + _WORKER_STATUS_GRACE_SECONDS)
+    ref = actor.post_and_hold.remote(key, url, payload, max_retries, headers=headers, timeout=timeout, **options)
     try:
         status = await asyncio.wait_for(_await_ref(ref), backstop)
     except BaseException as error:
         # Cancelled, or the worker never reported: stop the call (a queued call never
-        # dispatches, a running one closes its connection) and free any held result.
+        # dispatches, a running one closes its connection) and release the take.
         _cancel_remote_post(ref)
         _discard_remote_result(actor, key)
         if isinstance(error, asyncio.TimeoutError):
@@ -631,18 +682,18 @@ async def _post_remote_with_deadline(actor, url, payload, max_retries, *, header
                 "slot or the worker was lost (not a worker-reported generation timeout)"
             ) from error
         raise
+    if "failure" in status or status.get("timed_out"):
+        _discard_remote_result(actor, key)
     if "failure" in status:
         raise status["failure"].exception()
     if status.get("timed_out"):
         raise TimeoutError(f"HTTP worker deadline {timeout:g}s passed after {status['elapsed_seconds']:.1f}s")
     # Delivery: the generation already finished in time. Do not count transfer
     # or caller backpressure against the deadline. Actor death still raises.
-    try:
-        return await actor.take_result.remote(key)
-    except asyncio.CancelledError:
-        # The take may not have run yet; do not leave the response held.
-        _discard_remote_result(actor, key)
-        raise
+    result = await _await_ref(response)
+    if result is None:
+        raise RuntimeError(f"HTTP worker dropped the response for {key} after reporting success")
+    return result
 
 
 def _discard_remote_result(actor, key) -> None:

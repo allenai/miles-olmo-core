@@ -102,18 +102,46 @@ def validate_spans(spans, length, *, replay_version):
     return result
 
 
-def record_response(sample, meta):
-    """Keep original probabilities and latest routes, adding transportable provenance."""
+def response_prefix(sample):
+    """The provenance already recorded for a response that generation is about to continue.
+
+    Returns ``None`` for a fresh sample. A continued response (``never_give_up`` with
+    ``--ngu-budget-unit tokens``) keeps its earlier tokens and their spans; the next
+    :func:`record_response` appends the new tokens' spans after them.
+    """
+    if not sample.response_length:
+        return None
+    record = (sample.train_metadata or {}).get("policy_refresh")
+    if not isinstance(record, dict):
+        raise ValueError("Policy refresh cannot continue a response without its recorded provenance")
+    spans = validate_spans(record.get("spans"), sample.response_length, replay_version=record.get("replay_version"))
+    return dict(length=sample.response_length, spans=spans)
+
+
+def record_response(sample, meta, *, prefix=None):
+    """Keep original probabilities and latest routes, adding transportable provenance.
+
+    ``prefix`` is :func:`response_prefix` taken before this call's tokens were appended; the
+    server reports spans for this call's tokens only, so they are shifted past the prefix.
+    """
     replay_version = version_number(meta.get("weight_version"))
-    spans = validate_spans(meta.get("weight_versions"), sample.response_length, replay_version=replay_version)
+    prefix_length, prefix_spans = (0, []) if prefix is None else (prefix["length"], prefix["spans"])
+    generated = sample.response_length - prefix_length
+    new_spans = validate_spans(meta.get("weight_versions"), generated, replay_version=replay_version)
+    spans = validate_spans(
+        prefix_spans
+        + [dict(span, start=span["start"] + prefix_length, end=span["end"] + prefix_length) for span in new_spans],
+        sample.response_length,
+        replay_version=replay_version,
+    )
     scores = sample.rollout_log_probs
     if scores is None or len(scores) != sample.response_length or not all(math.isfinite(x) for x in scores):
         raise ValueError("Policy refresh requires one finite original rollout logprob per response token")
     records = meta.get("output_token_logprobs")
-    if records is None or len(records) != sample.response_length:
+    if records is None or len(records) != generated:
         raise ValueError("Policy refresh response is missing token/logprob records")
     received = records.tokens() if isinstance(records, TokenLogprobs) else [x[1] for x in records]
-    if received != sample.tokens[-sample.response_length :]:
+    if received != sample.tokens[-generated:]:
         raise ValueError("Policy refresh behavior logprobs are not aligned with response tokens")
     provenance = {"spans": spans, "replay_version": replay_version}
     # Keep server observations distinct from inferred publication boundaries:

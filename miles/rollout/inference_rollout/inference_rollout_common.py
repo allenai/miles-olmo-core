@@ -18,7 +18,7 @@ from miles.rollout.base_types import (
     RolloutFnTrainOutput,
 )
 from miles.rollout.generate_hub.single_turn import generate
-from miles.rollout.generate_utils.generate_endpoint_utils import policy_uses_routing_key
+from miles.rollout.generate_utils.generate_endpoint_utils import apply_sample_max_response_len, policy_uses_routing_key
 from miles.rollout.inference_rollout.compatibility import load_generate_function
 from miles.rollout.rm_hub import async_rm, batched_async_rm
 from miles.utils.lifecycle import TrajectoryLifecycle
@@ -98,7 +98,7 @@ async def generate_and_rm(
                 GenerateFnInput(
                     state=state,
                     sample=sample,
-                    sampling_params=deepcopy(sampling_params),
+                    sampling_params=deepcopy(apply_sample_max_response_len(sampling_params, sample)),
                     evaluation=evaluation,
                 )
             )

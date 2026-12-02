@@ -100,11 +100,36 @@ def _validate_never_give_up_args(args) -> None:
         getattr(args, "custom_async_data_buffer_path_per_model", None) is None
     ), "never_give_up runs in the default fully-async data buffer; drop --custom-async-data-buffer-path"
     assert not args.partial_rollout, "never_give_up does not support --partial-rollout"
+    if getattr(args, "ngu_budget_unit", "samples") == "tokens":
+        _validate_token_never_give_up_args(args)
+        return
+    assert (
+        getattr(args, "ngu_response_len_per_round", None) is None
+    ), "--ngu-response-len-per-round needs --ngu-budget-unit tokens"
     # The Core trainer steps on exactly --global-batch-size samples, so it needs the fixed sample
     # budget that never_give_up drains without a dynamic global batch size.
     assert not (
         getattr(args, "train_backend", None) == "olmo_core" and args.use_dynamic_global_batch_size
     ), "never_give_up under --train-backend olmo_core does not support --use-dynamic-global-batch-size"
+
+
+def _validate_token_never_give_up_args(args) -> None:
+    per_round = args.ngu_response_len_per_round
+    assert per_round is not None and 1 <= per_round < args.rollout_max_response_len, (
+        "--ngu-budget-unit tokens needs --ngu-response-len-per-round in [1, --rollout-max-response-len), got "
+        f"{per_round} with --rollout-max-response-len {args.rollout_max_response_len}"
+    )
+    assert (
+        getattr(args, "ngu_max_budget", None) is None and args.ngu_requeue_probability is None
+    ), "--ngu-max-budget and --ngu-requeue-probability count attempts; --ngu-budget-unit tokens makes none"
+    assert (
+        args.custom_generate_function_path is None
+    ), "--ngu-budget-unit tokens resumes cut-off responses with the built-in single-turn generate function"
+    # A continued response's tokens span weight versions. The homogeneous (barrier/engine_drain)
+    # buffer rejects such groups; the refresh buffer validates their per-token provenance.
+    assert (
+        args.custom_async_data_buffer_path != _CORE_HOMOGENEOUS_DATA_BUFFER_PATH
+    ), "--ngu-budget-unit tokens under --train-backend olmo_core needs publication_mode=refresh"
 
 
 def _resolve_rollout_functions(args) -> None:
@@ -884,6 +909,30 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 type=float,
                 default=1.0,
                 help="Reward at which a prompt counts as solved; NGU never requeues a solved prompt.",
+            )
+            parser.add_argument(
+                "--ngu-budget-unit",
+                type=str,
+                choices=["samples", "tokens"],
+                default="samples",
+                help=(
+                    "What never_give_up spends its budget on. samples (default): another attempt of "
+                    "--n-samples-per-prompt fresh responses (see --ngu-max-budget). tokens: no new attempts; "
+                    "the responses of an unsolved group that ran out of tokens continue where they stopped, "
+                    "--ngu-response-len-per-round more tokens at a time, up to --rollout-max-response-len tokens "
+                    "each. Groups keep --n-samples-per-prompt samples, so tokens needs no dynamic global batch "
+                    "size. Under --train-backend olmo_core it needs publication_mode=refresh."
+                ),
+            )
+            parser.add_argument(
+                "--ngu-response-len-per-round",
+                type=int,
+                default=None,
+                help=(
+                    "With --ngu-budget-unit tokens: response tokens each round gives a response, so its first "
+                    "round stops at this length and every continuation adds this many more, up to "
+                    "--rollout-max-response-len."
+                ),
             )
             parser.add_argument(
                 "--rollout-submission-granularity",

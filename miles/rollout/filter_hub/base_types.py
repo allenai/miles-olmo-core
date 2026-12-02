@@ -31,6 +31,9 @@ class UnusedSamplesHandler(Protocol):
     def collect_metrics(self) -> dict[str, float]:
         return {}
 
+    def prepare_group(self, group: list[Sample]) -> None:
+        """Called on every prompt group right before it is submitted for generation; may edit it in place."""
+
     def pre_staleness_filter(
         self, group: list[Sample | list[Sample]], *, current_version: int | None
     ) -> list[Sample | list[Sample]]:

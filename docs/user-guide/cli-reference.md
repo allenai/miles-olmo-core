@@ -284,6 +284,8 @@ Sections mirror the launch-script argument groups.
 | `--ngu-requeue-probability` | float | None (= 1.0) | With `never_give_up`, probability of requeuing a rejected unsolved group instead of dropping it. Mutually exclusive with `--ngu-max-budget`. |
 | `--ngu-max-budget` | int | None | With `never_give_up`, maximum attempts per unsolved prompt as a multiple of `--n-samples-per-prompt`; retries are deterministic until it is spent. Mutually exclusive with `--ngu-requeue-probability`. |
 | `--ngu-solved-reward` | float | 1.0 | Reward at which `never_give_up` treats a prompt as solved and stops retrying it. |
+| `--ngu-budget-unit` | str | samples | What `never_give_up` spends its budget on: `samples` retries the prompt with fresh responses; `tokens` continues an unsolved group's cut-off responses, `--ngu-response-len-per-round` tokens at a time, up to `--rollout-max-response-len`. Token groups keep `--n-samples-per-prompt` samples, so no dynamic global batch size is needed; under the Core trainer it needs `publication_mode=refresh`. |
+| `--ngu-response-len-per-round` | int | None | With `--ngu-budget-unit tokens`, response tokens per round: a fresh response stops here and each continuation adds this many more. |
 | `--rollout-submission-granularity` | enum | driver | `group` or `sample`: what frees rollout submission capacity. Unset means `sample` under `--fully-async`, `group` otherwise. |
 | `--buffer-filter-path` | str | – | Buffer dequeue filter. |
 | `--rollout-sample-filter-path` | str | – | Per-sample filter. |

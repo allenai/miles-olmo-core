@@ -28,8 +28,10 @@ from miles.rollout.generate_utils.generate_endpoint_utils import (
     update_sample_from_response,
 )
 from miles.rollout.inference_rollout.inference_rollout_eval import run_eval_datasets
+from miles.rollout.never_give_up_tokens import is_continuation
 from miles.utils import logger_utils
 from miles.utils.http_utils import post
+from miles.utils.types import Sample
 
 logger = logger_utils.setup_logger(__name__)
 
@@ -87,8 +89,13 @@ class RefreshingRolloutFn(ManagedFullyAsyncRolloutFn):
         )
 
     async def _generate_group(self, prompt_group):
-        if any(s.generate_function_path or s.response_length or s.multimodal_inputs for s in prompt_group):
-            raise ValueError("Policy refresh supports fresh, single-turn text requests without custom generators")
+        if any(s.generate_function_path or s.multimodal_inputs for s in prompt_group) or not (
+            is_continuation(prompt_group) or not any(s.response_length for s in prompt_group)
+        ):
+            raise ValueError(
+                "Policy refresh supports fresh, single-turn text requests without custom generators, "
+                "and never_give_up token continuations"
+            )
         observed = getattr(self.args.olmo_core, "pipeline_observation_interval", 0) > 0
         records = sibling_timing.start_group(prompt_group) if observed else None
         outcome = "completed"
@@ -131,14 +138,24 @@ class RefreshingRolloutFn(ManagedFullyAsyncRolloutFn):
 
     async def _generate_response_impl(self, input):
         sample = input.sample
-        prepared = getattr(self, "_prepared_prompt_ids", {}).get(id(sample))
-        payload, halt = compute_request_payload(
-            input.args,
+        prefix = policy_refresh.response_prefix(sample)
+        if prefix is None:
+            prepared = getattr(self, "_prepared_prompt_ids", {}).get(id(sample))
             # Responses own their mutable token lists; the prepared prefix is
             # immutable. Unrendered/direct generation paths stay unchanged.
-            input_ids=list(prepared) if prepared is not None else compute_prompt_ids_from_sample(input.state, sample),
-            sampling_params=input.sampling_params,
-        )
+            input_ids = list(prepared) if prepared is not None else compute_prompt_ids_from_sample(input.state, sample)
+            sampling_params = input.sampling_params
+        else:
+            # A never_give_up token continuation resumes the response from its last token.
+            # max_new_tokens holds the sample's whole response budget; the response already used part of it.
+            input_ids = list(sample.tokens)
+            budget = input.sampling_params.get("max_new_tokens", input.args.rollout_max_response_len)
+            sampling_params = {**input.sampling_params, "max_new_tokens": budget - sample.response_length}
+        payload, halt = compute_request_payload(input.args, input_ids=input_ids, sampling_params=sampling_params)
+        if payload is None and prefix is not None:
+            # The continuation has no room left: the response stays as it was, cut off.
+            sample.status = Sample.Status.TRUNCATED
+            return GenerateFnOutput(samples=sample)
         if payload is None:
             raise ValueError(f"Policy refresh prompt has no response-token budget ({halt}); increase context length")
         payload["rid"] = uuid.uuid4().hex
@@ -204,7 +221,7 @@ class RefreshingRolloutFn(ManagedFullyAsyncRolloutFn):
             raise RuntimeError("Policy refresh request did not finish; refusing a partial training sample")
         conversion_start = time.monotonic()
         await update_sample_from_response(input.args, sample, payload, output)
-        record = policy_refresh.record_response(sample, output["meta_info"])
+        record = policy_refresh.record_response(sample, output["meta_info"], prefix=prefix)
         if timing is not None:
             timing["sample_conversion_seconds"] = time.monotonic() - conversion_start
         logger.info(

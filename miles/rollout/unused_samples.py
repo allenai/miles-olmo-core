@@ -3,6 +3,7 @@
 from miles.rollout.filter_hub.base_types import UnusedSamplesHandler, discard_unused
 from miles.rollout.filter_hub.common_filters import FilterReason
 from miles.rollout.never_give_up import NeverGiveUp
+from miles.rollout.never_give_up_tokens import TokenNeverGiveUp
 
 
 class DropUnused(UnusedSamplesHandler):
@@ -29,6 +30,8 @@ class RetryUnused(UnusedSamplesHandler):
 
 def make_unused_samples_handler(args, data_source) -> UnusedSamplesHandler:
     name = args.async_unused_samples_handler
+    if name == "never_give_up" and getattr(args, "ngu_budget_unit", "samples") == "tokens":
+        return TokenNeverGiveUp(args, data_source=data_source)
     if name == "never_give_up":
         return NeverGiveUp(args, data_source=data_source)
     if name == "retry":

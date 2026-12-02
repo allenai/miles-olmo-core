@@ -24,7 +24,7 @@ import httpx
 from miles.backends.core_utils import async_capacity, infra_timeouts
 from miles.backends.core_utils.rollout import observation_io, pipeline_observer, rollout_errors
 from miles.backends.core_utils.rollout.errors import FINITE_POOL_PROVIDERS, GenerationInterrupted, PromptPoolExhausted
-from miles.rollout.fully_async_rollout import FullyAsyncRolloutFn
+from miles.rollout.fully_async_rollout import FullyAsyncRolloutFn, prepare_submitted_group
 from miles.rollout.inference_rollout.inference_rollout_train import get_worker_urls
 from miles.rollout.submission_scheduler import make_submission_scheduler
 from miles.utils import logger_utils
@@ -241,6 +241,7 @@ class ManagedFullyAsyncRolloutFn(FullyAsyncRolloutFn):
 
     def _submit_managed_group(self) -> asyncio.Task:
         [group] = self.data_source.get_samples(1)
+        prepare_submitted_group(self._handle_unused, group)
         self._producing_groups[cast(int, group[0].group_index)] = group
         self._scheduler.on_submit([group])
         task = asyncio.create_task(self._generate_group(group))

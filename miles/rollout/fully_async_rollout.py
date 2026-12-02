@@ -129,6 +129,7 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
         samples = self.data_source.get_samples(1)
         self._scheduler.on_submit(samples)
         [prompt_group] = samples
+        prepare_submitted_group(self._handle_unused, prompt_group)
         return asyncio.create_task(self._generate_group(prompt_group)), prompt_group
 
     async def _generate_group(self, prompt_group: list[Sample]) -> DataBufferInput:
@@ -244,6 +245,12 @@ class FullyAsyncRolloutFn(BaseRolloutFn):
         return RolloutFnTrainOutput(
             samples=data, metrics={**self._output.get_metrics(input.trainer_model_id), **metrics}
         )
+
+
+def prepare_submitted_group(handler, group: list[Sample]) -> None:
+    """Let the unused-samples handler set up a group before it generates; plain callables have no hook."""
+    if (prepare := getattr(handler, "prepare_group", None)) is not None:
+        prepare(group)
 
 
 async def _end_worker(worker: asyncio.Task) -> None:

@@ -40,6 +40,7 @@ from miles.utils.processing_utils import (
 from miles.utils.types import Sample
 
 from .generate_utils.generate_endpoint_utils import (
+    apply_sample_max_response_len,
     compute_routing_headers,
     get_indexer_topk_from_response,
     policy_uses_routing_key,
@@ -335,6 +336,7 @@ async def generate_and_rm(
         if sink is not None:
             sink.gen_start(sample)
 
+        sampling_params = apply_sample_max_response_len(sampling_params, sample)
         with state.dp_rank_context() as _:
             # Check sample.generate_function_path for per-sample custom_generate_function_path (e.g., from eval dataset config)
             custom_func_path = getattr(sample, "generate_function_path", None) or args.custom_generate_function_path

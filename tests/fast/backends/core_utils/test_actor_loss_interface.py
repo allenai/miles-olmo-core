@@ -45,10 +45,16 @@ def test_actor_training_scores_match_direct_response_log_probs(monkeypatch):
 def test_capture_evaluation_snapshot_sets_blocking_export_pause_only_on_fresh_export(monkeypatch, tmp_path):
     worker = object.__new__(actor.OLMoCoreTrainRayActor)
     worker.clock = SimpleNamespace(completed_steps=50)
+    worker._hf_export_group = object()
     exported_targets = []
     worker.export_hf = lambda rollout_id, path: exported_targets.append((rollout_id, path))
     monkeypatch.setattr(actor.dist, "get_rank", lambda: 0)
-    monkeypatch.setattr(actor.dist, "broadcast_object_list", lambda obj, src=0: None)
+
+    def broadcast_snapshot_exists(values, *, src, group):
+        assert src == 0
+        assert group is worker._hf_export_group
+
+    monkeypatch.setattr(actor.dist, "broadcast_object_list", broadcast_snapshot_exists)
 
     existing_dir = tmp_path / "already-exported"
     existing_dir.mkdir()
@@ -61,3 +67,27 @@ def test_capture_evaluation_snapshot_sets_blocking_export_pause_only_on_fresh_ex
     assert exported_targets == [(49, str(fresh_dir))]
     assert worker.consume_blocking_export_pause() is True
     assert worker.consume_blocking_export_pause() is False
+
+
+def test_export_waits_on_dedicated_gloo_group(monkeypatch, tmp_path):
+    worker = object.__new__(actor.OLMoCoreTrainRayActor)
+    worker.train_module = object()
+    worker.hf_config = object()
+    worker._hf_export_group = object()
+    default_group = object()
+    used_groups = []
+
+    def gather_errors(errors, error, *, group):
+        assert error is None
+        used_groups.append(group)
+
+    monkeypatch.setattr(actor.dist, "get_rank", lambda: 1)
+    monkeypatch.setattr(actor.dist, "get_world_size", lambda: 2)
+    monkeypatch.setattr(actor.dist, "all_gather_object", gather_errors)
+    monkeypatch.setattr(actor.distributed_utils, "get_gloo_group", lambda: default_group)
+    monkeypatch.setattr(actor.models, "export_state", lambda module, config, *, retain: {})
+
+    worker.export_hf(49, tmp_path / "snapshot")
+    worker._agree(lambda: None)
+
+    assert used_groups == [worker._hf_export_group, default_group]

@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import time
+from datetime import timedelta
 from pathlib import Path
 from typing import cast
 
@@ -51,6 +52,7 @@ from miles.utils.hf_utils.config import HF_EXPORT_COMPLETE_MARKER
 from miles.utils.processing_utils import load_tokenizer
 
 logger = logger_utils.setup_logger(__name__)
+HF_EXPORT_TIMEOUT = timedelta(minutes=60)
 
 
 class OLMoCoreTrainRayActor(TrainRayActor):
@@ -72,6 +74,8 @@ class OLMoCoreTrainRayActor(TrainRayActor):
             raise ValueError("Core backend does not support independent-DP recovery")
         with startup_stage(args, "distributed_init"):
             super()._init_common(args, role, with_ref=with_ref, with_opd_teacher=False)
+            # Export waiters need time for rank zero to write the full model to shared storage.
+            self._hf_export_group = dist.new_group(backend="gloo", timeout=HF_EXPORT_TIMEOUT)
         self._agree(lambda: training_metrics.init_tracking(args))
         self._observed_response_tokens = 0
         torch.manual_seed(args.seed)
@@ -221,7 +225,7 @@ class OLMoCoreTrainRayActor(TrainRayActor):
     def _get_parallel_config(self):
         return self.train_parallel_config
 
-    def _agree(self, operation):
+    def _agree(self, operation, *, group=None):
         error = None
         result = None
         try:
@@ -229,7 +233,9 @@ class OLMoCoreTrainRayActor(TrainRayActor):
         except Exception as exc:
             error = f"rank {dist.get_rank()}: {type(exc).__name__}: {exc}"
         errors = [None] * dist.get_world_size()
-        dist.all_gather_object(errors, error, group=distributed_utils.get_gloo_group())
+        if group is None:
+            group = distributed_utils.get_gloo_group()
+        dist.all_gather_object(errors, error, group=group)
         if any(errors):
             raise RuntimeError("Core RL validation failed: " + "; ".join(e for e in errors if e))
         return result
@@ -942,7 +948,7 @@ class OLMoCoreTrainRayActor(TrainRayActor):
         target = Path(target)
         # All ranks make the same decision; a failed collective/export propagates.
         exists = [target.exists() if dist.get_rank() == 0 else None]
-        dist.broadcast_object_list(exists, src=0)
+        dist.broadcast_object_list(exists, src=0, group=self._hf_export_group)
         if not exists[0]:
             self.export_hf(rollout_id, str(target))
             self._blocking_export_since_sync = True
@@ -973,7 +979,7 @@ class OLMoCoreTrainRayActor(TrainRayActor):
             )
             (target / HF_EXPORT_COMPLETE_MARKER).touch()
 
-        self._agree(write_snapshot)
+        self._agree(write_snapshot, group=self._hf_export_group)
 
     def sleep(self, tags=None):
         raise NotImplementedError("Core trainer offload is not qualified; use --no-offload-train")

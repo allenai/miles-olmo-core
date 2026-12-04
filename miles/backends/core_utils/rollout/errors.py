@@ -14,5 +14,15 @@ class GenerationRequestTimeout(TimeoutError):
     """One generation exceeded its deadline; its entire prompt group can retry."""
 
 
+class WorkerStatusTimeout(GenerationRequestTimeout):
+    """The distributed HTTP worker never reported a status (no actor slot, or lost);
+    retried like a generation timeout but diagnosed separately."""
+
+
 class PromptPoolExhausted(RuntimeError):
     """All finite prompt pools are drained; no complete training batch remains."""
+
+
+class ResponseLost(GenerationRequestTimeout):
+    """The distributed HTTP worker finished a generation but no longer held its response
+    when the producer took it; retried like a generation timeout, diagnosed separately."""

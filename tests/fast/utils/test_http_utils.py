@@ -677,7 +677,7 @@ class TestDistributedPostActors:
                 return object()
 
         monkeypatch.setattr(ray, "nodes", lambda: [{"NodeID": fake_ray_node_id(0), "Alive": True}])
-        monkeypatch.setattr(ray, "remote", lambda _cls: _FakeActorClass())
+        monkeypatch.setattr(ray, "remote", lambda **_options: lambda _cls: _FakeActorClass())
         monkeypatch.setattr(http_utils, "_post_actors", [])
         monkeypatch.setattr(http_utils, "_client_concurrency", 7)
 
@@ -713,7 +713,9 @@ def _run_init_ray_distributed_post(
     captured: dict[str, type] = {}
     remote_actor_class = _RecordingRemoteActorClass()
 
-    def _fake_remote(cls: type) -> _RecordingRemoteActorClass:
+    def _fake_remote(cls: type | None = None, **options):
+        if cls is None:  # ray.remote(**options)(cls)
+            return _fake_remote
         captured["actor_class"] = cls
         return remote_actor_class
 

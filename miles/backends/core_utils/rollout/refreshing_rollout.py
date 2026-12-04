@@ -20,7 +20,7 @@ from miles.backends.core_utils.rollout import (
     sibling_timing,
 )
 from miles.backends.core_utils.rollout.async_rollout import ManagedFullyAsyncRolloutFn
-from miles.backends.core_utils.rollout.errors import GenerationRequestTimeout
+from miles.backends.core_utils.rollout.errors import GenerationRequestTimeout, ResponseLost, WorkerStatusTimeout
 from miles.backends.core_utils.rollout.generation_admission import GenerationAdmission
 from miles.rollout.base_types import GenerateFnOutput, RolloutFnEvalOutput
 from miles.rollout.generate_hub.single_turn import generate as single_turn_generate
@@ -31,7 +31,7 @@ from miles.rollout.generate_utils.generate_endpoint_utils import (
 )
 from miles.rollout.inference_rollout.inference_rollout_eval import run_eval_datasets
 from miles.rollout.inference_rollout.inference_rollout_train import get_worker_urls
-from miles.utils import logger_utils
+from miles.utils import http_utils, logger_utils
 from miles.utils.http_utils import post
 from miles.utils.types import Sample
 
@@ -195,15 +195,17 @@ class RefreshingRolloutFn(ManagedFullyAsyncRolloutFn):
             # compaction. Ray transports flat arrays; the producer retains
             # shape and policy-provenance checks without rebuilding one
             # Python list per generated token.
-            output = await asyncio.wait_for(
-                post(
-                    url,
-                    payload,
-                    max_retries=1,
-                    headers=refresh_routing.request_headers(input.args, sample, payload["rid"]),
-                    decode_routed_experts=payload.get("return_routed_experts", False),
-                    compact_token_logprobs=True,
-                ),
+            # The deadline covers the request while it is outstanding at the
+            # HTTP worker (router queue, generation, refresh pauses), not the
+            # transfer of a finished response to this producer: when the
+            # completed queue backs up, delivery can lag by many minutes.
+            output = await post(
+                url,
+                payload,
+                max_retries=1,
+                headers=refresh_routing.request_headers(input.args, sample, payload["rid"]),
+                decode_routed_experts=payload.get("return_routed_experts", False),
+                compact_token_logprobs=True,
                 timeout=infra_timeouts.seconds(timeout),
             )
             if timing is not None:
@@ -223,12 +225,25 @@ class RefreshingRolloutFn(ManagedFullyAsyncRolloutFn):
                 rollout_errors.failure_description(error),
             )
             raise
+        except http_utils.WorkerResponseLost as error:
+            raise ResponseLost(
+                f"Policy refresh request {payload['rid']}: {error}. The HTTP worker's delivery calls were "
+                "saturated past the response grace; the prompt group is retried."
+            ) from error
+        except http_utils.WorkerStatusTimeout as error:
+            self._abort_abandoned_request(payload["rid"])
+            raise WorkerStatusTimeout(
+                f"Policy refresh request {payload['rid']}: {error}. Check HTTP worker saturation "
+                "(http_post_actors_per_node / concurrency) and worker health; this is not an engine "
+                "generation timeout."
+            ) from error
         except TimeoutError as error:
             # The deadline cancels the await; the engine would keep decoding to the end.
             self._abort_abandoned_request(payload["rid"])
             raise GenerationRequestTimeout(
                 f"Policy refresh request {payload['rid']} exceeded core.refresh_request_timeout={timeout:g}s. "
-                "This covers serving queue time, generation and refresh pauses. Check engine progress and "
+                "This covers serving queue time, generation and refresh pauses, not delivery of a finished response. "
+                "Check engine progress and "
                 "admission pressure; increase the request timeout for deliberately long responses. "
                 "core.engine_drain_timeout only controls eval/export/shutdown draining."
             ) from error

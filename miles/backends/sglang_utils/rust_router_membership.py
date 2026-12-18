@@ -18,7 +18,7 @@ logger = logger_utils.setup_logger(__name__)
 
 MEMBERSHIP_TIMEOUT_SECONDS = 60.0
 POLL_SECONDS = 0.1
-REQUEST_TIMEOUT = httpx.Timeout(60.0, connect=10.0)
+REQUEST_TIMEOUT = httpx.Timeout(30.0, connect=10.0)
 SLOW_REQUEST_SECONDS = 5.0
 
 

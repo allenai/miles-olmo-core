@@ -19,6 +19,7 @@ class RollingPublication:
         self._window_task = None
         self._publication_lock = asyncio.Lock()
         self._publication_serial = 0
+        self._published_version: int | None = None
         self.deliveries = {}
         self.version: int | None = None
 
@@ -124,6 +125,7 @@ class RollingPublication:
                     await self.inference.abort_update_weights()
                 raise
             self._publication_serial += 1
+            self._published_version = snapshot.version
             if info is not None:
                 self._window_task = asyncio.create_task(self._finish_window(info))
             return result
@@ -142,6 +144,7 @@ class RollingPublication:
                 async with self._publication_lock:
                     if serial == self._publication_serial:
                         released = True
+                        published_version = self._published_version
                         router_membership_started = time.monotonic()
                         try:
                             await self.inference.end_update_weights(info.snapshot_cell_id_to_hashes)
@@ -149,7 +152,11 @@ class RollingPublication:
                             log_router_membership_latency(
                                 self.args,
                                 elapsed_seconds=time.monotonic() - router_membership_started,
-                                rollout_id=self.version - 1 if self.version is not None and self.version > 0 else None,
+                                rollout_id=(
+                                    published_version - 1
+                                    if published_version is not None and published_version > 0
+                                    else None
+                                ),
                             )
                         await self.inference.prepare_rollout(0)
                         return

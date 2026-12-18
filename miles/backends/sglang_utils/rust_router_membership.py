@@ -16,9 +16,10 @@ from miles.utils.http_utils import GeneralHttpClientProvider
 
 logger = logger_utils.setup_logger(__name__)
 
-MEMBERSHIP_TIMEOUT_SECONDS = 30.0
+MEMBERSHIP_TIMEOUT_SECONDS = 60.0
 POLL_SECONDS = 0.1
-REQUEST_TIMEOUT = httpx.Timeout(10.0)
+REQUEST_TIMEOUT = httpx.Timeout(60.0, connect=10.0)
+SLOW_REQUEST_SECONDS = 5.0
 
 
 def controller_manages_router(args) -> bool:
@@ -50,14 +51,37 @@ class RustRouterMembership:
         )
 
     async def _request(self, method, path, **kwargs):
-        response = await GeneralHttpClientProvider.client().request(
-            method, f"{self.router_url}{path}", timeout=REQUEST_TIMEOUT, **kwargs
-        )
+        started = time.monotonic()
+        try:
+            response = await GeneralHttpClientProvider.client().request(
+                method, f"{self.router_url}{path}", timeout=REQUEST_TIMEOUT, **kwargs
+            )
+        finally:
+            elapsed = time.monotonic() - started
+            if elapsed >= SLOW_REQUEST_SECONDS:
+                logger.warning(
+                    "Slow router control-plane request: method=%s path=%s worker=%s seconds=%.3f threshold=%.1f",
+                    method,
+                    path,
+                    self.worker_url,
+                    elapsed,
+                    SLOW_REQUEST_SECONDS,
+                )
         response.raise_for_status()
         return response
 
     async def _find(self):
-        response = await self._request("GET", "/workers")
+        while True:
+            try:
+                response = await self._request("GET", "/workers")
+                break
+            except (httpx.TimeoutException, httpx.NetworkError) as error:
+                logger.warning(
+                    "Router membership lookup failed, retrying: worker=%s error=%r",
+                    self.worker_url,
+                    error,
+                )
+                await asyncio.sleep(POLL_SECONDS)
         workers = response.json()["workers"]
         matches = {}
         for worker in workers:
@@ -114,8 +138,10 @@ class RustRouterMembership:
                     logger.warning("Router registration acknowledgement lost: worker=%s", self.worker_url)
                 else:
                     self.worker_id = response.json()["worker_id"]
+                workers = None
             while True:
-                workers = await self._find()
+                if workers is None:
+                    workers = await self._find()
                 if workers.keys() == self._expected_urls and all(
                     worker.get("is_healthy") is True for worker in workers.values()
                 ):
@@ -131,6 +157,7 @@ class RustRouterMembership:
                     )
                     return
                 await asyncio.sleep(POLL_SECONDS)
+                workers = None
 
     def _require_parent_identity(self):
         if self.worker_id is None:

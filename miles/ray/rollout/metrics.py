@@ -4,6 +4,7 @@ from typing import Any
 
 import numpy as np
 
+from miles.backends.sglang_utils.rust_router_membership import SLOW_REQUEST_SECONDS
 from miles.rollout.session.v2.metrics import SESSION_ROLLOUT_METRICS_KEY
 from miles.utils.function_registry import load_function
 from miles.utils.iter_utils import group_by
@@ -19,6 +20,50 @@ from miles.utils.tracking_utils import tracking
 from miles.utils.types import Sample, is_partial_group_padding
 
 logger = logging.getLogger(__name__)
+_ROUTER_MEMBERSHIP_SLOW_EVENTS: dict[str | None, int] = {}
+
+
+def log_router_membership_latency(
+    args,
+    *,
+    elapsed_seconds: float,
+    rollout_id: int | None = None,
+    trainer_model_id: str | None = None,
+    slow_threshold_seconds: float = SLOW_REQUEST_SECONDS,
+) -> int:
+    """Warn and log W&B metrics when router membership reconciliation is slow."""
+    is_slow = elapsed_seconds >= slow_threshold_seconds
+    slow_events = _ROUTER_MEMBERSHIP_SLOW_EVENTS.get(trainer_model_id, 0)
+    if is_slow:
+        slow_events += 1
+        _ROUTER_MEMBERSHIP_SLOW_EVENTS[trainer_model_id] = slow_events
+        logger.warning(
+            "Slow router membership reconciliation: rollout_id=%s trainer_model_id=%s "
+            "seconds=%.3f threshold=%.1f slow_events=%d",
+            rollout_id,
+            trainer_model_id,
+            elapsed_seconds,
+            slow_threshold_seconds,
+            slow_events,
+        )
+    if rollout_id is None:
+        return slow_events
+    try:
+        step = compute_rollout_step(args, rollout_id)
+        log_dict, step_key = namespace_metrics(
+            {
+                "rollout/router_membership/seconds": elapsed_seconds,
+                "rollout/router_membership/slow_event": int(is_slow),
+                "rollout/router_membership/slow_events": slow_events,
+            },
+            trainer_model_id=trainer_model_id,
+            step_name="rollout/step",
+            step=step,
+        )
+        tracking.log(args, log_dict, step_key=step_key)
+    except Exception:
+        logger.warning("Could not log router membership latency metrics", exc_info=True)
+    return slow_events
 
 
 def log_eval_rollout_data(rollout_id, args, data, extra_metrics: dict[str, Any] | None = None):

@@ -13,6 +13,7 @@ from miles.ray.rollout.metrics import (
     _compute_zero_std_metrics,
     log_eval_rollout_data,
     log_rollout_data,
+    log_router_membership_latency,
 )
 from miles.rollout.session.v2.metrics import SESSION_ROLLOUT_METRICS_KEY
 from miles.utils.types import Sample, WeightVersionSpan, WeightVersionsPerCall
@@ -570,3 +571,82 @@ class TestEvalMetrics:
         assert step_key == "eval/step"
         assert payload["eval/gsm8k"] == 0.5
         assert not any(key.startswith("alpha/") for key in payload)
+
+
+class TestRouterMembershipLatencyMetrics:
+    def test_fast_and_slow_events_are_counted_warned_and_logged_to_tracking(self, monkeypatch, caplog):
+        monkeypatch.setattr(
+            "miles.ray.rollout.metrics._ROUTER_MEMBERSHIP_SLOW_EVENTS",
+            {},
+        )
+        calls: list[tuple[dict, str]] = []
+        monkeypatch.setattr(
+            "miles.ray.rollout.metrics.tracking.log",
+            lambda _args, payload, step_key: calls.append((payload, step_key)),
+        )
+        args = make_args()
+
+        with caplog.at_level("WARNING", logger="miles.ray.rollout.metrics"):
+            assert log_router_membership_latency(args, elapsed_seconds=0.25, rollout_id=1) == 0
+            assert not caplog.records
+            assert log_router_membership_latency(args, elapsed_seconds=6.5, rollout_id=2) == 1
+            assert len(caplog.records) == 1
+            assert "Slow router membership reconciliation" in caplog.records[0].message
+            assert log_router_membership_latency(args, elapsed_seconds=1.0, rollout_id=3) == 1
+            assert log_router_membership_latency(args, elapsed_seconds=12.0, rollout_id=None) == 2
+            assert log_router_membership_latency(args, elapsed_seconds=0.2, rollout_id=4) == 2
+
+        assert len(calls) == 4
+        assert calls[0] == (
+            {
+                "rollout/router_membership/seconds": 0.25,
+                "rollout/router_membership/slow_event": 0,
+                "rollout/router_membership/slow_events": 0,
+                "rollout/step": 1,
+            },
+            "rollout/step",
+        )
+        assert calls[1] == (
+            {
+                "rollout/router_membership/seconds": 6.5,
+                "rollout/router_membership/slow_event": 1,
+                "rollout/router_membership/slow_events": 1,
+                "rollout/step": 2,
+            },
+            "rollout/step",
+        )
+        assert calls[2] == (
+            {
+                "rollout/router_membership/seconds": 1.0,
+                "rollout/router_membership/slow_event": 0,
+                "rollout/router_membership/slow_events": 1,
+                "rollout/step": 3,
+            },
+            "rollout/step",
+        )
+        assert calls[3] == (
+            {
+                "rollout/router_membership/seconds": 0.2,
+                "rollout/router_membership/slow_event": 0,
+                "rollout/router_membership/slow_events": 2,
+                "rollout/step": 4,
+            },
+            "rollout/step",
+        )
+
+    def test_slow_events_are_namespaced_per_policy(self, monkeypatch):
+        monkeypatch.setattr("miles.ray.rollout.metrics._ROUTER_MEMBERSHIP_SLOW_EVENTS", {})
+        calls: list[tuple[dict, str]] = []
+        monkeypatch.setattr(
+            "miles.ray.rollout.metrics.tracking.log",
+            lambda _args, payload, step_key: calls.append((payload, step_key)),
+        )
+        args = make_args()
+
+        assert log_router_membership_latency(args, elapsed_seconds=7.0, rollout_id=5, trainer_model_id="alpha") == 1
+        assert log_router_membership_latency(args, elapsed_seconds=0.5, rollout_id=5, trainer_model_id="beta") == 0
+
+        assert calls[0][1] == "alpha/rollout/step"
+        assert calls[0][0]["alpha/rollout/router_membership/slow_events"] == 1
+        assert calls[1][1] == "beta/rollout/step"
+        assert calls[1][0]["beta/rollout/router_membership/slow_events"] == 0

@@ -1,6 +1,7 @@
 """Driver lifecycle for the opt-in engine-drain publisher."""
 
 import asyncio
+import time
 import uuid
 from typing import Any, cast
 
@@ -8,6 +9,7 @@ import ray
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
 from miles.backends.core_utils.publication.engine_delivery import EngineDelivery
+from miles.ray.rollout.metrics import log_router_membership_latency
 
 
 class RollingPublication:
@@ -27,7 +29,15 @@ class RollingPublication:
         except BaseException:
             await self.inference.abort_update_weights()
             raise
-        await self.inference.end_update_weights(info.snapshot_cell_id_to_hashes)
+        router_membership_started = time.monotonic()
+        try:
+            await self.inference.end_update_weights(info.snapshot_cell_id_to_hashes)
+        finally:
+            log_router_membership_latency(
+                self.args,
+                elapsed_seconds=time.monotonic() - router_membership_started,
+                rollout_id=None,
+            )
         if self.args.check_weight_update_equal:
             await self.inference.check_weights(
                 action="compare",
@@ -132,7 +142,15 @@ class RollingPublication:
                 async with self._publication_lock:
                     if serial == self._publication_serial:
                         released = True
-                        await self.inference.end_update_weights(info.snapshot_cell_id_to_hashes)
+                        router_membership_started = time.monotonic()
+                        try:
+                            await self.inference.end_update_weights(info.snapshot_cell_id_to_hashes)
+                        finally:
+                            log_router_membership_latency(
+                                self.args,
+                                elapsed_seconds=time.monotonic() - router_membership_started,
+                                rollout_id=self.version - 1 if self.version is not None and self.version > 0 else None,
+                            )
                         await self.inference.prepare_rollout(0)
                         return
         except BaseException:

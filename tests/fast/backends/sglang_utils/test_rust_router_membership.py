@@ -161,3 +161,115 @@ async def test_removal_accepts_404_only_after_confirming_absence(registry):
     await member.remove(retire=True)
     assert not workers and member.worker_id is None
     await client.aclose()
+
+
+def test_default_timeouts_and_slow_threshold():
+    assert module.MEMBERSHIP_TIMEOUT_SECONDS == 60.0
+    assert module.REQUEST_TIMEOUT.read == 30.0
+    assert module.REQUEST_TIMEOUT.read < module.MEMBERSHIP_TIMEOUT_SECONDS
+    assert module.REQUEST_TIMEOUT.connect == 10.0
+    assert module.SLOW_REQUEST_SECONDS == 5.0
+
+
+async def test_slow_control_plane_request_logs_warning(registry, monkeypatch, caplog):
+    member, workers, calls, state, tasks, client = registry
+    monkeypatch.setattr(module, "SLOW_REQUEST_SECONDS", 0.01)
+
+    orig_request = client.request
+
+    async def slow_request(method, url, **kwargs):
+        await asyncio.sleep(0.02)
+        return await orig_request(method, url, **kwargs)
+
+    monkeypatch.setattr(client, "request", slow_request)
+    try:
+        with caplog.at_level("WARNING", logger=module.__name__):
+            await member.ensure_registered()
+        assert any("Slow router control-plane request" in rec.message for rec in caplog.records)
+        assert member.worker_id == "worker-1"
+    finally:
+        await asyncio.gather(*tasks)
+        await client.aclose()
+
+
+async def test_transient_find_errors_are_retried_within_membership_budget(monkeypatch, caplog):
+    workers = {"worker-1": dict(id="worker-1", url="http://engine", is_healthy=True)}
+    failures = [httpx.ReadTimeout("router stalled"), httpx.ReadError("reset")]
+    get_attempts = 0
+
+    async def respond(request):
+        nonlocal get_attempts
+        if request.method == "GET":
+            get_attempts += 1
+            if failures:
+                raise failures.pop(0)
+            return httpx.Response(200, json={"workers": list(workers.values())})
+        raise AssertionError(request)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    monkeypatch.setattr(GeneralHttpClientProvider, "client", lambda: client)
+    monkeypatch.setattr(module, "POLL_SECONDS", 0.001)
+    monkeypatch.setattr(module, "MEMBERSHIP_TIMEOUT_SECONDS", 0.5)
+    member = module.RustRouterMembership("http://router", "http://engine", worker_id="worker-1")
+    try:
+        with caplog.at_level("WARNING", logger=module.__name__):
+            await member.ensure_registered()
+        assert get_attempts == 3
+        assert sum("Router membership lookup failed, retrying" in rec.message for rec in caplog.records) == 2
+    finally:
+        await client.aclose()
+
+
+async def test_persistent_find_timeout_raises_timeout_error_at_budget(monkeypatch):
+    async def respond(request):
+        raise httpx.ReadTimeout("router stalled")
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    monkeypatch.setattr(GeneralHttpClientProvider, "client", lambda: client)
+    monkeypatch.setattr(module, "POLL_SECONDS", 0.001)
+    monkeypatch.setattr(module, "MEMBERSHIP_TIMEOUT_SECONDS", 0.05)
+    member = module.RustRouterMembership("http://router", "http://engine", worker_id="worker-1")
+    try:
+        with pytest.raises(TimeoutError):
+            await member.ensure_registered()
+    finally:
+        await client.aclose()
+
+
+async def test_already_registered_healthy_worker_uses_single_find(registry):
+    member, workers, calls, state, tasks, client = registry
+    try:
+        await member.ensure_registered()
+        calls.clear()
+        await member.ensure_registered()
+        assert calls == [("GET", "/workers")]
+    finally:
+        await asyncio.gather(*tasks)
+        await client.aclose()
+
+
+async def test_stalled_read_recovers_on_retry_within_membership_budget(monkeypatch, caplog):
+    workers = {"worker-1": dict(id="worker-1", url="http://engine", is_healthy=True)}
+    attempts = 0
+
+    async def respond(request):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            await asyncio.sleep(0.05)
+            raise httpx.ReadTimeout("first read timed out")
+        return httpx.Response(200, json={"workers": list(workers.values())})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    monkeypatch.setattr(GeneralHttpClientProvider, "client", lambda: client)
+    monkeypatch.setattr(module, "POLL_SECONDS", 0.001)
+    monkeypatch.setattr(module, "REQUEST_TIMEOUT", httpx.Timeout(0.05, connect=0.05))
+    monkeypatch.setattr(module, "MEMBERSHIP_TIMEOUT_SECONDS", 0.3)
+    member = module.RustRouterMembership("http://router", "http://engine", worker_id="worker-1")
+    try:
+        with caplog.at_level("WARNING", logger=module.__name__):
+            await member.ensure_registered()
+        assert attempts == 2
+        assert any("Router membership lookup failed, retrying" in rec.message for rec in caplog.records)
+    finally:
+        await client.aclose()

@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import socket
+import time
 from typing import NamedTuple
 
 import ray
@@ -10,6 +11,7 @@ from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 from miles.backends.megatron_utils.megatron_config import MegatronTrainerConfig, compute_trainer_args
 from miles.backends.training_utils.checkpoint.tracker import read_checkpoint_tracker_iteration
 from miles.ray.rollout.inference_controller import UpdatableEngines
+from miles.ray.rollout.metrics import log_router_membership_latency
 from miles.ray.rollout.router_manager import resolve_router_addrs, wait_session_server_ready
 from miles.ray.specs.inference import (
     SESSION_SERVER_POOL_ID,
@@ -329,7 +331,16 @@ async def update_weights(
     except BaseException:
         await inference_controller.abort_update_weights()
         raise
-    await inference_controller.end_update_weights(snapshot_cell_id_to_hashes=info.snapshot_cell_id_to_hashes)
+    router_membership_started = time.monotonic()
+    try:
+        await inference_controller.end_update_weights(snapshot_cell_id_to_hashes=info.snapshot_cell_id_to_hashes)
+    finally:
+        log_router_membership_latency(
+            args,
+            elapsed_seconds=time.monotonic() - router_membership_started,
+            rollout_id=rollout_id,
+            trainer_model_id=trainer_model_id,
+        )
 
     await _maybe_log_inference_engine_weight_checksums(
         args, inference_controller=inference_controller, rollout_id=rollout_id, trainer_model_id=trainer_model_id
